@@ -1,4 +1,4 @@
-package io.github.shangxinxiaolin.spool.store.sqlite.journal;
+package io.github.shangxinxiaolin.spool.store.jdbc.journal;
 
 import io.github.shangxinxiaolin.spool.journal.codec.Json;
 import io.github.shangxinxiaolin.spool.journal.event.Event;
@@ -9,10 +9,10 @@ import io.github.shangxinxiaolin.spool.journal.projection.StepResult;
 import io.github.shangxinxiaolin.spool.journal.projection.StepState;
 import io.github.shangxinxiaolin.spool.journal.payload.RecordedError;
 import io.github.shangxinxiaolin.spool.store.jdbc.AutoCommit;
+import io.github.shangxinxiaolin.spool.store.jdbc.JdbcTx;
 import io.github.shangxinxiaolin.spool.store.jdbc.RowMapper;
 import io.github.shangxinxiaolin.spool.store.jdbc.Rows;
-import io.github.shangxinxiaolin.spool.store.sqlite.SqliteSession;
-import io.github.shangxinxiaolin.spool.store.sqlite.SqliteTx;
+import io.github.shangxinxiaolin.spool.store.jdbc.Session;
 
 import java.util.List;
 import java.util.Map;
@@ -22,8 +22,14 @@ import java.util.TreeMap;
  * The {@code events} table, which is append-only, and the {@code step_results} table, which is the
  * projection rebuilt by folding the events. A step row is always written in the same transaction as
  * the event that produced it.
+ *
+ * <p>Both tables hold JSON as the text it was written with. The runtime reads a step's output back
+ * and hands it to the agent code on replay, and folds the events to check the projection against
+ * them, so a database that reordered keys, dropped whitespace or rewrote numbers on storage would
+ * change what the agent code sees. Each backend therefore declares these columns as text that must
+ * be valid JSON, never as a type that normalizes it.
  */
-public final class SqliteJournal {
+public final class JournalTables {
 
     private static final String EVENT_COLUMNS = "run_id, seq, type, step_seq, payload, writer_epoch, created_at";
 
@@ -64,7 +70,7 @@ public final class SqliteJournal {
 
     private static final String UPSERT_STEP = """
             INSERT INTO step_results (%s)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, {json}, {json}, {json}, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (run_id, step_seq) DO UPDATE SET
                 kind = excluded.kind, name = excluded.name, fingerprint = excluded.fingerprint,
                 state = excluded.state, attempt = excluded.attempt,
@@ -75,11 +81,11 @@ public final class SqliteJournal {
                 started_at = excluded.started_at, finished_at = excluded.finished_at
             """.formatted(STEP_COLUMNS);
 
-    private SqliteJournal() {
+    private JournalTables() {
     }
 
     /** Events after {@code afterSeq}, in sequence order. Each statement is its own read. */
-    public static List<Event> list(SqliteSession session, String runId, long afterSeq, int limit) {
+    public static List<Event> list(Session session, String runId, long afterSeq, int limit) {
         return session.autoCommit(connection -> AutoCommit.query(
                 connection, "SELECT " + EVENT_COLUMNS + " FROM events WHERE run_id = ? AND seq > ?"
                         + " ORDER BY seq ASC LIMIT ?",
@@ -87,7 +93,7 @@ public final class SqliteJournal {
     }
 
     /** The whole step projection of a run, keyed by step number. */
-    public static Map<Integer, StepResult> steps(SqliteTx tx, String runId) {
+    public static Map<Integer, StepResult> steps(JdbcTx tx, String runId) {
         Map<Integer, StepResult> steps = new TreeMap<>();
         for (Map.Entry<Integer, StepResult> row : tx.query(
                 "SELECT step_seq, " + STEP_COLUMNS + " FROM step_results WHERE run_id = ? ORDER BY step_seq ASC",
@@ -98,20 +104,20 @@ public final class SqliteJournal {
     }
 
     /** The next event sequence number of a run, assuming no concurrent append in this transaction. */
-    public static long nextSeq(SqliteTx tx, String runId) {
+    public static long nextSeq(JdbcTx tx, String runId) {
         return tx.scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id = ?", runId);
     }
 
     /** Appends one event with an explicitly assigned sequence number. */
-    public static void append(SqliteTx tx, String runId, long seq, EventType type, int stepSeq,
+    public static void append(JdbcTx tx, String runId, long seq, EventType type, int stepSeq,
             String payload, long writerEpoch, long createdAtMillis) {
         Object step = stepSeq == 0 ? null : stepSeq;
-        tx.update("INSERT INTO events (" + EVENT_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+        tx.update("INSERT INTO events (" + EVENT_COLUMNS + ") VALUES (?, ?, ?, ?, {json}, ?, ?)",
                 runId, seq, type.name(), step, payload, writerEpoch, createdAtMillis);
     }
 
     /** Writes the projection row of one step. */
-    public static void upsertStep(SqliteTx tx, String runId, int stepSeq, StepResult result) {
+    public static void upsertStep(JdbcTx tx, String runId, int stepSeq, StepResult result) {
         tx.update(UPSERT_STEP,
                 runId,
                 stepSeq,

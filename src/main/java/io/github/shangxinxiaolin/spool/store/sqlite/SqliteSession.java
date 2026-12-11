@@ -2,6 +2,7 @@ package io.github.shangxinxiaolin.spool.store.sqlite;
 
 import io.github.shangxinxiaolin.spool.store.error.StoreException;
 import io.github.shangxinxiaolin.spool.store.jdbc.AutoCommit;
+import io.github.shangxinxiaolin.spool.store.jdbc.Session;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -16,7 +17,7 @@ import java.time.Instant;
  *
  * <p>Callers run on a platform thread (the store executor); none of this is virtual-thread aware.
  */
-public final class SqliteSession implements AutoCloseable {
+public final class SqliteSession implements Session {
 
     private static final String PRAGMAS = """
             PRAGMA busy_timeout = 5000;
@@ -54,21 +55,14 @@ public final class SqliteSession implements AutoCloseable {
         }
     }
 
-    /** The connection, for {@link AutoCommit} helpers. Auto-commit stays on. */
-    public Connection connection() {
-        return connection;
-    }
-
-    /** The database clock, read outside any transaction. */
+    /** The database clock, read outside any transaction. Auto-commit stays on for the read. */
+    @Override
     public Instant now() {
         return AutoCommit.instant(connection, SqliteTx.CLOCK);
     }
 
-    /**
-     * Runs {@code work} in one write transaction and commits. A exception from {@code work} rolls
-     * everything back and propagates; so does a failed commit.
-     */
-    public synchronized <T> T inWrite(SqliteWork<T> work) {
+    @Override
+    public synchronized <T> T inWrite(Work<T> work) {
         try (SqliteTx tx = SqliteTx.beginImmediate(connection)) {
             T result = work.run(tx);
             tx.commit();
@@ -76,8 +70,8 @@ public final class SqliteSession implements AutoCloseable {
         }
     }
 
-    /** Runs {@code work} in one read transaction, so its reads share a snapshot. */
-    public synchronized <T> T inRead(SqliteWork<T> work) {
+    @Override
+    public synchronized <T> T inRead(Work<T> work) {
         try (SqliteTx tx = SqliteTx.beginRead(connection)) {
             T result = work.run(tx);
             tx.commit();
@@ -85,8 +79,9 @@ public final class SqliteSession implements AutoCloseable {
         }
     }
 
-    /** Runs {@code work} on the connection in auto-commit mode. For single-statement reads only. */
-    public synchronized <T> T autoCommit(SqliteAuto<T> work) {
+    /** Auto-commit stays on, and the lock is held for the one statement, so it sees the latest data. */
+    @Override
+    public synchronized <T> T autoCommit(Auto<T> work) {
         return work.run(connection);
     }
 
@@ -97,19 +92,5 @@ public final class SqliteSession implements AutoCloseable {
         } catch (SQLException e) {
             throw new StoreException("close sqlite", e);
         }
-    }
-
-    /** One unit of work inside a transaction. */
-    @FunctionalInterface
-    public interface SqliteWork<T> {
-
-        T run(SqliteTx tx);
-    }
-
-    /** One auto-commit statement on the connection. */
-    @FunctionalInterface
-    public interface SqliteAuto<T> {
-
-        T run(Connection connection);
     }
 }

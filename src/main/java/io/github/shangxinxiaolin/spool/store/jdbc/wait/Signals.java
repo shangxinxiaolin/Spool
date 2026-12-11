@@ -1,17 +1,17 @@
-package io.github.shangxinxiaolin.spool.store.sqlite.wait;
+package io.github.shangxinxiaolin.spool.store.jdbc.wait;
 
 import io.github.shangxinxiaolin.spool.journal.codec.Json;
 import io.github.shangxinxiaolin.spool.journal.codec.RawJson;
 import io.github.shangxinxiaolin.spool.journal.event.EventType;
 import io.github.shangxinxiaolin.spool.journal.payload.Payloads;
 import io.github.shangxinxiaolin.spool.store.error.RunStateException;
+import io.github.shangxinxiaolin.spool.store.jdbc.JdbcTx;
+import io.github.shangxinxiaolin.spool.store.jdbc.Session;
+import io.github.shangxinxiaolin.spool.store.jdbc.journal.JournalTables;
+import io.github.shangxinxiaolin.spool.store.jdbc.run.RunLifecycle;
+import io.github.shangxinxiaolin.spool.store.jdbc.run.Runs;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
-import io.github.shangxinxiaolin.spool.store.sqlite.SqliteSession;
-import io.github.shangxinxiaolin.spool.store.sqlite.SqliteTx;
-import io.github.shangxinxiaolin.spool.store.sqlite.journal.SqliteJournal;
-import io.github.shangxinxiaolin.spool.store.sqlite.run.RunLifecycle;
-import io.github.shangxinxiaolin.spool.store.sqlite.run.SqliteRuns;
 import io.github.shangxinxiaolin.spool.store.wait.signal.Signal;
 
 /**
@@ -19,36 +19,41 @@ import io.github.shangxinxiaolin.spool.store.wait.signal.Signal;
  * determinism check. Delivery is idempotent on {@code (run_id, signal_id)}.
  *
  * <p>A run suspended on a signal wait is woken by the signal itself: the same transaction that
- * accepts the signal also consumes it, resolves the waiting step and makes the run claimable. The
- * executor checks the inbox for an already-arrived signal while holding the run lock, so there is no
- * gap in which a signal arrives, the step then starts waiting, and nobody wakes the run.
+ * accepts the signal also consumes it, resolves the waiting step and makes the run claimable.
+ *
+ * <p>Delivery and the creation of a wait both start by locking the run, so they always run one
+ * after the other, never in between each other. The executor checks the inbox for an
+ * already-arrived signal while holding the lock, and delivery finds the run suspended, or not,
+ * under the same lock. Without that order a signal could land in the inbox while the run is
+ * deciding to wait on it, and the run would wait forever next to an inbox that holds what it
+ * waits for.
  */
-public final class SqliteSignals {
+public final class Signals {
 
-    private SqliteSignals() {
+    private Signals() {
     }
 
     /**
      * Delivers a signal. A repeated {@code signalId} is a no-op. Throws {@link RunStateException}
      * when the run has already ended.
      */
-    public static void add(SqliteSession session, String runId, Signal signal) {
+    public static void add(Session session, String runId, Signal signal) {
         session.inWrite(tx -> {
-            long now = tx.dbNowMillis();
-            Run run = SqliteRuns.require(tx, runId);
+            Run run = Runs.lock(tx, runId);
             if (run.status().isTerminal()) {
                 throw new RunStateException("run " + runId + " is already " + run.status());
             }
+            long now = tx.dbNowMillis();
             int inserted = tx.update("""
                     INSERT INTO signals (run_id, signal_id, name, payload, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, {json}, ?)
                     ON CONFLICT (run_id, signal_id) DO NOTHING
                     """, runId, signal.id(), signal.name(), signal.payload(), now);
             if (inserted == 0) {
                 return null;
             }
-            long seq = SqliteJournal.nextSeq(tx, runId);
-            SqliteJournal.append(tx, runId, seq, EventType.SIGNAL_RECEIVED, 0,
+            long seq = JournalTables.nextSeq(tx, runId);
+            JournalTables.append(tx, runId, seq, EventType.SIGNAL_RECEIVED, 0,
                     Json.encode(new Payloads.Signal(signal.id(), signal.name(), RawJson.of(signal.payload()))),
                     0, now);
             if (run.status() != RunStatus.SUSPENDED) {
@@ -72,13 +77,13 @@ public final class SqliteSignals {
                     UPDATE timers SET state = 'cancelled'
                     WHERE run_id = ? AND step_seq = ? AND kind = 'wait_timeout' AND state = 'pending'
                     """, runId, step);
-            SqliteRuns.wake(tx, runId);
+            Runs.wake(tx, runId);
             return null;
         });
     }
 
     /** Marks a signal as consumed by a step; the inbox deduplicates on this column. */
-    static void consume(SqliteTx tx, String runId, String signalId, int stepSeq) {
+    public static void consume(JdbcTx tx, String runId, String signalId, int stepSeq) {
         tx.update("""
                 UPDATE signals SET consumed_step_seq = ?
                 WHERE run_id = ? AND signal_id = ? AND consumed_step_seq IS NULL

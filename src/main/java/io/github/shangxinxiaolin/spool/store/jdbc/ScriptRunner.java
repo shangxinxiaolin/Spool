@@ -1,4 +1,4 @@
-package io.github.shangxinxiaolin.spool.store.sqlite;
+package io.github.shangxinxiaolin.spool.store.jdbc;
 
 import io.github.shangxinxiaolin.spool.store.error.StoreException;
 
@@ -11,16 +11,16 @@ import java.util.List;
  * behaviour differs between drivers; a migration must not depend on that. The script is split at
  * the semicolons that end a statement, never inside a comment, a string or a quoted name.
  *
- * <p>Scripts hold plain DDL and data statements. A trigger body, which contains semicolons of its
- * own, is not supported.
+ * <p>Scripts hold plain DDL and data statements. A function or trigger body, which contains
+ * semicolons of its own, is not supported.
  */
-final class SqliteScript {
+final class ScriptRunner {
 
-    private SqliteScript() {
+    private ScriptRunner() {
     }
 
     /** Runs every statement of {@code script}, in order, inside the transaction. */
-    static void run(SqliteTx tx, String script) {
+    static void run(JdbcTx tx, String script) {
         for (String statement : split(script)) {
             tx.execute(statement);
         }

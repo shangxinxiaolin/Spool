@@ -26,8 +26,9 @@ public final class Rows {
         return rs.getLong(column);
     }
 
+    /** A flag column: an integer 0 or 1 on one dialect, a boolean on the other. */
     public static boolean flag(ResultSet rs, String column) throws SQLException {
-        return rs.getInt(column) != 0;
+        return rs.getBoolean(column);
     }
 
     public static Instant instant(ResultSet rs, String column) throws SQLException {

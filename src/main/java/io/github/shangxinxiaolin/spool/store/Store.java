@@ -34,6 +34,15 @@ public interface Store extends AutoCloseable {
     /** The schema version this build carries. A worker starts only when both are equal. */
     int supportedSchemaVersion();
 
+    /**
+     * How many threads may call this store at once, which is how many platform threads the
+     * runtime dedicates to it. {@code 1} unless the backend is pooled: a pooled store answers
+     * with the number of its connections, so that a thread never waits for a connection.
+     */
+    default int ioParallelism() {
+        return 1;
+    }
+
     /** Inserts a {@code PENDING} run. A conflicting idempotency key returns the existing run. */
     Run createRun(Run run);
 
@@ -65,6 +74,10 @@ public interface Store extends AutoCloseable {
      * Runs {@code action} in one transaction after locking the run row and checking the owner, epoch,
      * status and lease. A failed check throws {@link LeaseLostException} without calling
      * {@code action}; an exception from {@code action} rolls the transaction back.
+     *
+     * <p>{@code action} may run more than once: a backend whose database throws away a
+     * transaction outright, as PostgreSQL does to one side of a deadlock, starts it over on a new
+     * one. Everything {@code action} does must therefore go through the {@link Tx} it is given.
      */
     void withRun(String runId, String ownerId, long epoch, TxAction action);
 

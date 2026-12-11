@@ -14,7 +14,9 @@ import java.time.Instant;
  * DEFERRED transaction.
  *
  * <p>Write transactions are always {@code BEGIN IMMEDIATE}: the database write lock is taken before
- * the first statement, so a later read-then-write never fails while upgrading its lock.
+ * the first statement, so a later read-then-write never fails while upgrading its lock. That
+ * single lock is also this dialect's row lock: every transaction already sees the whole database to
+ * itself, so locking a row is a plain read and nothing waits.
  */
 public final class SqliteTx extends JdbcTx {
 
@@ -48,9 +50,11 @@ public final class SqliteTx extends JdbcTx {
     }
 
     /**
-     * The database clock read after the transaction began. Read once and then cached, so every
-     * comparison and timestamp written in this transaction uses the same instant.
+     * The database clock read once in the transaction. For a write transaction that is right after
+     * the write lock was taken, so every comparison and timestamp written uses one instant that
+     * is later than any wait for the lock.
      */
+    @Override
     public Instant dbNow() {
         if (now == null) {
             now = Instant.ofEpochMilli(scalar(CLOCK));
@@ -58,9 +62,32 @@ public final class SqliteTx extends JdbcTx {
         return now;
     }
 
-    /** Epoch milliseconds of {@link #dbNow()}, for binding to a statement. */
-    public long dbNowMillis() {
-        return dbNow().toEpochMilli();
+    /** {@code BEGIN IMMEDIATE} holds the database write lock until the transaction ends. */
+    @Override
+    protected String lockSuffix() {
+        return "";
+    }
+
+    /** No other transaction can hold a row: there is nothing to skip and nothing to wait for. */
+    @Override
+    public String skipLockedSuffix() {
+        return "";
+    }
+
+    @Override
+    protected String jsonParameter() {
+        return "?";
+    }
+
+    @Override
+    public boolean tableExists(String table) {
+        return scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table) > 0;
+    }
+
+    /** The transaction's {@code BEGIN IMMEDIATE} already keeps every other migrator out. */
+    @Override
+    public void lockSchema() {
+        // nothing to do: the write lock of this transaction is the schema lock
     }
 
     @Override
