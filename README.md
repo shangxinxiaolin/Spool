@@ -1,12 +1,12 @@
-# Spool — 可恢复的 Java Agent 运行时
+# Spool — 面向量化 Agent 的实盘交易与风控 Runtime
 
-面向 Java Agent 的持久化执行运行时。Agent 是一个普通的同步 Java 方法：它通过显式的步骤调用使用模型和工具、发起等待、委派子 Agent；进度、恢复、调度和审计历史交给 Runtime。架构速览与交付范围见[总体规格](docs/agent-runtime-spec.md)，协议与 Java 执行模型的完整定义见[详细设计](docs/agent-runtime-design.md)。
+Spool 的目标是让量化 Agent 在重启、断线或成交回报迟到之后，仍能回答三个问题：**当时为什么决定交易？这笔单在券商那里是什么状态？账户现在还能承担多少风险？** 面向需要审批、持仓约束和成交对账的非高频策略，模型可参与提案，最终下单权属于执行层。
 
-当前状态：核心运行时已在 SQLite 与 PostgreSQL 两种后端上实现，两者共用一份存储协议和一套契约测试；换成 PostgreSQL 之后，多个进程可以共用一个数据库。一个构建只有在 11 道行为栅栏（荆棘滚轮）全部通过之后才算合格，合格标准与已知缺口见[总体规格第 7 节](docs/agent-runtime-spec.md#7-实现状态与差距)。[已验证的运行行为](docs/verified-behavior.md)由代码探针生成；设计范围与后续计划见[详细设计 14.1 节](docs/agent-runtime-design.md#141-实现状态)。
+**现在可以运行的是 Java 持久化执行内核。** 同步 Agent 方法可以调用工具、等待审批并在进程重启后复用已提交的步骤回执。SQLite 适合本地运行，多个 JVM 可用 PostgreSQL 共用队列。现有 11 道行为栅栏验证内核；意图协议、账户风控、订单台账、模拟盘和券商接入仍是设计，当前版本不能独立用于实盘。
 
-**应用场景：量化交易的决策慢层。** 一次量化决策是“观察 → 判断 → 提案 → 等待执行反馈 → 再判断”的循环：慢，有副作用（下单），会被进程重启打断。运行时在这里承担触发去重、决策快照、审批、交易意图的发送记录与等待成交，崩溃后决策周期从断点继续；意图去重、资金预留、订单与对账属于独立的执行快层。这部分目前是设计，执行引擎、意图协议的实现与模拟盘尚未开始，见[量化领域设计](docs/quant-domain-design.md)。
+**下一步：让一笔单走完。** 先在模拟场所跑通「提案 → 风控预留 → 发单 → 部分成交 → 撤单 → 对账」，再在券商已接单、本地尚无回执时强杀执行进程，以场所台账核对订单数、成交和剩余预留。通过后才接首个券商，单独验证断线补报和账户停单。首版不引入 Netty：模拟盘不需要网络；券商接入优先使用其 SDK 或 JDK HTTP/WebSocket 客户端。何时值得换传输层、每阶段凭什么进入下一阶段，见[交易产品演进路线](docs/quant-domain-design.md#12-产品演进路线)。
 
-## 快速开始
+## 快速开始：运行今天可用的内核
 
 需要 JDK 21 及以上，不使用预览特性。下面两段代码由测试 `QuickStartTest` 原样运行。
 
@@ -101,10 +101,10 @@ mvn test
 
 `mvn test` 需要一个 PostgreSQL：存储契约套件在上面跑一遍，运行时场景也在上面再跑一遍。它按这个顺序找一个：环境变量 `SPOOL_TEST_POSTGRES_URL`（连同 `SPOOL_TEST_POSTGRES_USER`、`SPOOL_TEST_POSTGRES_PASSWORD`）指向的数据库；Docker 可用时由 Testcontainers 启动的一个。都没有时，本机跳过这些用例；`CI` 环境下，或加了 `-Dspool.test.postgres.required=true` 时，跳过即失败。测试在数据库里为每个用例建自己的 schema，JVM 退出时删除。
 
-**合格只有一条定义：荆棘滚轮全部通过。** 它是标记为 `gauntlet` 的一组测试，每道栅栏对应运行时的一句承诺，比如进程在步骤执行中被杀后由另一个进程从断点接管、模型调用被限流后自愈、挂起的运行不占线程。`mvn test` 总是包含它；单独运行：
+**内核验收要求两种后端上所有适用的荆棘滚轮用例实际执行并通过。** `mvn test` 包含这些用例；单独验收时要求 PostgreSQL 可用：
 
 ```shell
-mvn test -Dgroups=gauntlet
+mvn test "-Dgroups=gauntlet" "-Dspool.test.postgres.required=true"
 ```
 
 任何一道失败，不论其余测试通过多少，这个构建都不合格。11 道栅栏的清单见[总体规格 7.4 节](docs/agent-runtime-spec.md#74-合格标准荆棘滚轮)，每道的用例与通过条件见[详细设计 13.6 节](docs/agent-runtime-design.md#136-荆棘滚轮)。
@@ -116,4 +116,4 @@ mvn test -Dgroups=gauntlet
 - [总体规格](docs/agent-runtime-spec.md)：架构速览、交付范围与当前差距。
 - [详细设计](docs/agent-runtime-design.md)：协议、Java 执行模型、API、存储、调度、测试与验收。
 - [调研](research/agent-runtime-survey.md)：Java 生态的引擎与框架、JDK 平台能力、驱动与库选型，以及设计依据的实测。
-- [量化领域设计](docs/quant-domain-design.md)：把运行时用于量化策略的决策慢层，以及它与执行快层之间的意图协议。
+- [交易与风控设计](docs/quant-domain-design.md)：交易意图、账户级风控、订单与成交、场所对账、产品验收和演进路线。
