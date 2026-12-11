@@ -24,7 +24,7 @@ flowchart TB
     subgraph Fast["执行快层：执行引擎（待实现）"]
         direction LR
         Gate["意图去重<br/>风控与预留"]
-        Orders["订单 / 成交 / 对账"]
+        Orders["订单 / 成交<br/>对账"]
         Ledger[("账户台账<br/>带序号的事件流")]
         Gate --> Orders --> Ledger
     end
