@@ -1,0 +1,12 @@
+/target/
+/.idea/
+/.github/modernize/
+*.iml
+hs_err_pid*.log
+replay_pid*.log
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+__pycache__/

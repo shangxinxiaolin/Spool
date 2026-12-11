@@ -1,0 +1,91 @@
+# Spool — 可恢复的 Java Agent 运行时
+
+面向 Java Agent 的持久化执行运行时。Agent 是一个普通的同步 Java 方法：它通过显式的步骤调用使用模型和工具、发起等待、委派子 Agent；进度、恢复、调度和审计历史交给 Runtime。架构速览与交付范围见[总体规格](docs/agent-runtime-spec.md)，协议与 Java 执行模型的完整定义见[详细设计](docs/agent-runtime-design.md)。
+
+当前状态：SQLite 单进程的核心运行时已实现。[已验证的运行行为](docs/verified-behavior.md)由代码探针生成；设计范围与后续计划见[详细设计 14.1 节](docs/agent-runtime-design.md#141-实现状态)。
+
+## 快速开始
+
+需要 JDK 21 及以上，不使用预览特性。下面两段代码由测试 `QuickStartTest` 原样运行。
+
+```java
+SqliteStore store = SqliteStore.open("agent.db");
+store.migrate();                       // 显式迁移；Runtime.create 只检查版本
+Runtime runtime = Runtime.create(Options.of(store));
+runtime.register("triage", Triage::run, RegisterOptions.of("1.0.0"));
+runtime.registerTool("ticket.create", new TicketTool(),
+        ToolOptions.builder("1.0.0").timeout(Duration.ofSeconds(10)).build());
+Worker worker = runtime.newWorker(WorkerOptions.builder().id("worker-1").build());
+Thread workerThread = Thread.ofPlatform().name("ar-worker").start(worker::run);
+RunHandle handle = runtime.start(RunOptions.builder("triage", "{\"report_id\":\"r-42\"}")
+        .idempotencyKey("r-42").build());
+Run run = runtime.client().await(handle.id(), Duration.ofMinutes(5));
+runtime.close();                       // 停止并排空 worker，然后关闭数据库
+workerThread.join();
+```
+
+几条约定：
+
+- **注册先于 worker。** 第一个 worker 创建之后，注册表关闭，再注册会抛 `IllegalStateException`。
+- **`Worker.run()` 在调用线程上阻塞**，直到 `close()` 请求停止并且排空完成。把它放在平台线程上调用；在虚拟线程上调用会被拒绝，因为它的循环直接执行 SQL。
+- **输入与输出都是 JSON 文本。** 运行的输入与输出、每个步骤的输入与输出都是 `String`，内容是一个 JSON 值；运行时不绑定任何 JSON 库。
+- **让控制信号传播。** `Suspended`、`Cancelled`、`ContinueAsNew` 是 `Error` 的子类，`catch (Exception e)` 捕获不到它们；不要 `catch (Throwable t)` 之后照常返回。
+
+## 一个会等待的 Agent
+
+```java
+static String withApproval(RunContext ctx, String input) {
+    // 步骤 1：调用被记录下来，重放时直接返回记录的输出，不再调用模型
+    String draft = ctx.llm(LlmCall.builder("stub", "m-1", "2026-01-01", "summarize " + input).build());
+    // 步骤 2：运行在这里挂起，直到有人做出决定；期间不占任何线程
+    ApprovalOutcome decision = ctx.approval(new ApprovalRequest("Create ticket", draft, draft,
+            Duration.ofHours(24), List.of()));
+    if (decision != ApprovalOutcome.APPROVED) {
+        return "{\"ticket\":null}";
+    }
+    // 步骤 3：只有方法真正走到这里才执行
+    return "{\"ticket\":" + ctx.tool("ticket.create", input) + "}";
+}
+```
+
+首次执行在第 2 步挂起，虚拟线程随之结束。审批人调用 `Client.approve` 之后，worker 认领这个运行，从方法第一行重跑：第 1 步直接返回记录的输出，第 2 步拿到决定，只有第 3 步真正执行。崩溃之后的恢复走的是同一条路，没有单独的恢复代码。
+
+步骤 API 的全部方法：`effect`、`tool`、`llm`、`subAgent`、`parallel`、`sleep`、`sleepUntil`、`waitForSignal`、`approval`、`now`、`patch`、`continueAsNew`。每次调用按调用顺序占一个步骤号；步骤之间只做廉价的确定性计算，读时钟用 `ctx.now()`，随机数与外部数据通过步骤取得。
+
+## 包与文件索引
+
+目录名对应 `src/main/java/io/github/shangxinxiaolin/spool/` 下的实际路径。公开包是 `api`、`journal`、`store`、`llm`，实现细节都在 `internal` 下。
+
+| 目录 | 内容 | 职责 |
+|---|---|---|
+| `api/`、`api/config/`、`api/control/` | `Runtime`、`RunContext`、`Agent`、`RunHandle`、`Worker`、`Client`；选项记录 | 对外入口。不访问数据库 |
+| `api/step/` 及 `wait/`、`parallel/` | `StepContext`、`ToolHandler`、`EffectHandler`、`LlmCall`、`Branch`、等待与并发选项 | 步骤参数与 handler 接口 |
+| `api/error/`、`api/error/control/` | `StepException` 及其子类、`ErrorKind`、`ErrorCodes`；三个控制信号 | 步骤代码可分支的失败，与不是失败的控制流 |
+| `journal/event/`、`journal/payload/` | `Event`、17 种 `EventType`、`Payloads`、`RecordedError` | 日志里写什么 |
+| `journal/codec/` | `Json`、`JsonValue`、`RawJson`、`Codec` | 不依赖第三方库的 JSON、规范化与摘要 |
+| `journal/projection/` | `Journal.fold` 及行转移、`Descriptor`、`StepResult` | 由事件推导投影；执行器写投影行也走这里 |
+| `store/`、`store/model/`、`store/wait/`、`store/error/` | `Store`、`Tx`、`Run`、`ClaimQuery`、`Signal`、`Timer`、`Approval`、异常 | 存储契约，不含方言 |
+| `store/jdbc/`、`store/sqlite/` | `SqliteStore`、事务、迁移、认领、日志、等待；`src/main/resources/.../migrations/` | SQLite 实现 |
+| `llm/` | `Provider`、`LlmRequest` | 模型调用接口，由应用实现 |
+| `internal/executor/` | `Execution`、`Executor`、`StepEngine` | 一个运行片段：五种结局、栅栏、取消与放弃 |
+| `internal/executor/step/`、`handler/`、`parallel/` | 各步骤种类；handler 线程；并发块 | 协议落到每种步骤上 |
+| `internal/sched/`、`internal/worker/` | `WorkerLoop`、`Heartbeat`、`Scanner`、`Scheduler`、`InFlight` | 认领、心跳、扫描、关闭与排空 |
+| `internal/client/`、`internal/runtime/`、`internal/registry/`、`internal/db/`、`internal.id/` | 控制面、运行时装配、注册表、存储执行器、UUIDv7 | 装配与共享基础设施 |
+| `src/test/java/` | 折叠与 JSON、存储契约、存储执行器，以及 10 个走公共 API 的端到端测试类 | 每个端到端测试都核对 `fold(events) == projection` |
+
+## 构建与测试
+
+```shell
+mvn test
+```
+
+编译带 `-Xlint:all -Werror`，任何告警都会让构建失败。依赖只有 `slf4j-api` 与 `sqlite-jdbc`。
+
+使用 Python 3 运行 `python scripts/behavior_docs.py --write` 可在全量测试通过后更新探针文档。去掉 `--write` 则只校验：文档过期、探针缺失或测试失败都会返回非零状态。GitHub Actions 在 push 和 pull request 上运行校验；普通 `mvn test` 不写文档。
+
+## 延伸阅读
+
+- [总体规格](docs/agent-runtime-spec.md)：架构速览、交付范围与当前差距。
+- [详细设计](docs/agent-runtime-design.md)：协议、Java 执行模型、API、存储、调度、测试与验收。
+- [调研](research/agent-runtime-survey.md)：Java 生态的引擎与框架、JDK 平台能力、驱动与库选型，以及设计依据的实测。
+- [量化领域设计](docs/quant-domain-design.md)：把运行时用于量化策略的决策慢层，以及它与执行快层之间的意图协议。
