@@ -19,8 +19,8 @@
 - 10 可靠性与运维：10.1 故障模式 · 10.2 SLO 与容量目标 · 10.3 升级与回滚 · 10.4 运行手册
 - 11 安全：11.1 信任边界 · 11.2 数据保护 · 11.3 访问控制与审计 · 11.4 多租户 · 11.5 供应链
 - 12 可观测性与调试：12.1 监听器接口 · 12.2 指标 · 12.3 日志与追踪 · 12.4 JFR · 12.5 告警 · 12.6 调试工具
-- 13 测试与验收：13.1 测试策略 · 13.2 场景契约 · 13.3 故障注入矩阵 · 13.4 基准测试 · 13.5 验收清单
-- 14 实施计划与风险：14.1 当前代码与设计的差距 · 14.2 里程碑 · 14.3 风险登记册 · 14.4 开放问题
+- 13 测试与验收：13.1 测试策略 · 13.2 场景契约 · 13.3 故障注入矩阵 · 13.4 基准测试 · 13.5 验收清单 · 13.6 荆棘滚轮
+- 14 实施计划与风险：14.1 实现状态 · 14.2 里程碑 · 14.3 风险登记册 · 14.4 开放问题
 - 15 附录：15.1 设计取舍来源对照 · 15.2 与 Go 版的差异对照 · 15.3 参考资料
 
 ## 0. 文档信息
@@ -44,7 +44,7 @@
 
 ### 0.3 与 Go 版的关系
 
-本仓库的 Go 版先于 Java 版完成了设计和两轮评审（见 [Go 详细设计](../../go/docs/agent-runtime-design.md)）。Java 版与它的关系有三条。
+Go 版先于 Java 版完成了设计和两轮评审（Go 详细设计在 `go/docs/` 下，与本仓库并列，不在本仓库里）。Java 版与它的关系有三条。
 
 1. **协议同源。** 事件类型、表结构、运行与步骤状态机、栅栏规则 F1 到 F6、幂等键格式、描述符结构，两个版本完全一致。两边各自实现，用同一组语言无关的 JSON 黄金样例验证（见 13.1 节）。
 2. **本文自洽。** 协议在第 4、5 章完整定义，Java 的读者不需要去读 Go 文档。
@@ -666,6 +666,8 @@ sequenceDiagram
     B->>DB: step 2 命中 返回审批决定 继续新的步骤
 ```
 
+**与图式和超级步模型的对照。** 图式编排引擎先定义节点和边，通常按超级步执行：每一轮里符合条件的节点并行运行，各拿一份状态副本，轮次结束后按固定顺序合并写入，并在轮末保存快照作为恢复点。本设计走另一条路，原因有两条。其一，快照只能恢复状态，不能恢复副作用：一轮进行到一半时进程被杀，回到快照后这一轮的节点会重新调用模型和工具，所以以副作用为主的系统仍然要逐步记录结果，Temporal 和 Restate 都是这样做的；本设计从一开始就只记结果。其二，快照要求状态是显式的、可序列化的数据，Agent 就得写成状态对象加节点函数；写成普通方法，循环、分支和局部变量都是语言自带的，代价是恢复要重放。两者对并行的态度是一致的，都不让并行的步骤共享可变状态：图式靠副本加合并，本设计靠单一写入者，handler 之间没有共享状态，`parallel` 的结果按声明顺序回到片段线程（5.9 节）。所以一次执行的步骤及其依赖事后可以画成有向无环图，但运行时既不预先定义这张图，也不靠它调度。
+
 **设计理由。** 选择"从头重放加记忆化"而不是"把函数的执行状态存下来"：JDK 没有公开的 continuation API，`jdk.internal.vm.Continuation` 只限定导出给 JDK 内部模块（调研 §2.3.4），所以 Java 无法序列化或捕获一个线程的栈；而重放让恢复只依赖日志，任何 worker 都能接管任何一个运行。代价是每次恢复都要重跑函数，所以步骤之间的代码必须廉价（D4），历史很长时用续接控制重放长度（见 7.6 节）。执行开始只读一次投影，让每个步骤的代价与历史长度无关：每个执行型步骤恰好两个写事务（目标值）；步骤开销 p99 不高于 10 毫秒（SQLite 本地磁盘）与 20 毫秒（PostgreSQL 同机房），均为目标值；重放时每个已记录步骤不高于 1 毫秒，10,000 步历史的恢复 p99 不高于 2 秒（目标值）。
 
 ### 5.2 事件日志
@@ -1231,6 +1233,8 @@ public interface Agent {
 
 它读起来是顺序代码，实际含义是一份可重放的脚本：运行每次被 worker 执行（首次启动、等待被解决、崩溃后接管）都从方法第一行重新运行，步骤 API 遇到已有记录时直接返回记录的结果，不执行 handler。没有注解，没有工作流类，不需要让 Agent 类实现任何接口：一个 lambda 就是一个 Agent。
 
+方法里可以有循环、分支和保存在局部变量里的状态，这正是它和"调用一次、循环、返回"的函数运行器的区别所在。循环每转一圈产生新的步骤，步骤号只增不减；状态在重放时由已记录的步骤结果原样重建，所以运行时既不保存调用栈，也不需要一个显式的状态对象。与外界的三类交互都走步骤：读环境是工具或模型调用，等环境是定时器、信号和审批，改环境是工具或 effect。
+
 **设计理由**（用重放代替恢复调用栈）：保证是 Agent 代码不需要线程调度器或可序列化的栈，可以用普通调试器单步，输入输出只需是 JSON 文本；代价是每次唤醒都要重跑方法开头的纯计算，历史越长重放越久，所以有 D1 到 D7 的约束（见 7.8 节）、5.3 节的记忆化和 7.6 节的续接。
 
 **输入输出是 JSON 文本。** 步骤的输入与输出、Agent 函数的输入与输出都是 `String`，内容是 JSON。这是有意的取舍：
@@ -1413,6 +1417,8 @@ try {
 ```
 
 重试策略是 `RetryPolicy`，四个字段：`maxAttempts`（含首次在内的总尝试次数上限，默认 3）、`initialInterval`（默认 1 秒）、`backoffCoefficient`（默认 2.0）、`maxInterval`（默认 30 秒）。取值优先级是步骤级（`ToolOptions.retry`、`EffectOptions.retry`）高于 Agent 级（`RegisterOptions.defaultRetry`），再高于运行时级（`Options.defaultStepRetry`），空值逐项回退；`LLM` 步骤没有步骤级策略，使用后两级。`maxAttempts` 为 1 表示不重试。
+
+**默认策略是为短暂抖动设的。** 3 次尝试、最长 30 秒的退避，撑不过一次持续几分钟的限流：策略耗尽后运行以 `FAILED` 结束，已完成的步骤留在日志里，却不能从这个断点续跑，重新发起是一次从头开始的运行（缺口见 14.1 节）。面对可以预见的限流有两种写法，都不需要改运行时：按限流的节奏配置策略，例如 10 次尝试、退避上限 1 分钟，退避等待是持久的，进程重启也不丢；或者在 Agent 代码里捕获 `Transient` 错误，`ctx.sleep` 之后再试。把限流识别成 `Transient` 是模型适配器的职责。两种结局各有栅栏把关，见 13.6 节的 G-04 与 G-05。
 
 重试退避、持久化 `retry` 定时器与重放唤醒的完整机制定义在 9.3 节。从 Agent 代码视角只需掌握两点：安排重试期间步骤转入 `waiting`（`wait_kind = 'retry'`）、运行置为 `SUSPENDED`，步骤 API 这时抛出的是 `Suspended`；重试耗尽或遇到不可重试错误时，步骤置为 `failed`、`StepException` 抛给 Agent 代码，运行保持 `RUNNING`，此后每次重放该步骤都抛出同一个错误。运行级没有自动重试：`FAILED` 是终态，重新发起是一次新的运行。
 
@@ -2256,6 +2262,8 @@ public interface Listener {
 | soak 测试 | 长时间混合负载 | 启动、等待、取消、崩溃注入交替进行 | 线程数与堆内存无单调增长 |
 | 基准测试 | 步骤开销、重放、吞吐、唤醒、接管 | JMH 加固定负载 | 达到 13.4 节列出的目标值 |
 
+跨进程的崩溃目前有一道真实的用例（13.6 节 G-01）：启动一个子 JVM，在步骤执行中把它强杀，由另一个进程接管。13.3 节矩阵其余各行的 `KillPoint` 注入还没有开始，那些场景仍在进程内模拟，做法是直接写入崩溃后会留下的状态。
+
 **黄金样例。** 一组放在仓库里的 JSON 文件：每个样例是一个运行的事件序列和期望得到的步骤投影，外加一批"JSON 值与期望摘要"的对照。Go 版与 Java 版各自用自己的实现跑这组样例。它锁定的正是调研时实测出的差异：`STEP_SCHEDULED` 的描述符是顶层三个键；规范化 JSON 对 `<>&`、U+2028 和增补平面字符的键怎么处理（调研 §3.5.6）。样例由两版共同维护，任何一方想改线格式都要先改样例。
 
 **故障注入用子 JVM 而不是进程内抛异常。** 只有进程真正消失，JDBC 连接里未提交的事务、缓冲区和线程池才不会替运行时收拾残局，崩溃时的持久状态才与生产一致。钩子在发布 jar 里是一次原子读加一次空判断。
@@ -2287,6 +2295,7 @@ public final class KillPoint {
 | unit | `mvn test`，JDK 21 | 是 |
 | golden | 黄金样例 | 是 |
 | conformance | `mvn test` 一条命令：`Store` 契约套件与 PostgreSQL 专属的并发用例，加上运行时场景在两种后端上各跑一遍（`runtime-on-postgres` 执行）。PostgreSQL 由 Testcontainers 提供，需要 Docker；或由 `SPOOL_TEST_POSTGRES_URL` 指定。本机没有时跳过，`CI` 环境下跳过即失败 | 是 |
+| gauntlet | 13.6 节的荆棘滚轮，标记为 `gauntlet` 的测试；包含在 `mvn test` 里，两种后端各跑一遍 | 是，任何一道失败即不合格 |
 | jdk-matrix | unit 与 conformance 的 SQLite 部分，JDK 25 与 27 | 是 |
 | determinism | 重放确定性测试与属性测试，固定随机种子的回归集 | 是 |
 | fault | 13.3 节矩阵，每个注入点一个用例 | 是 |
@@ -2417,8 +2426,9 @@ sequenceDiagram
 
 v1.0 的完成定义，每一项都是二元的：
 
+- [x] 荆棘滚轮（13.6 节）全部通过，并在两种后端上各跑一遍。这是其余各项之前的门槛。
 - [ ] 13.2 节的 47 个场景全部通过，每个场景有对应的自动化测试。
-- [ ] `store.conformance` 在 SQLite 与 PostgreSQL 上全部通过。
+- [x] `store.conformance` 在 SQLite 与 PostgreSQL 上全部通过。
 - [ ] 13.3 节矩阵逐行通过，每个注入点有独立用例。
 - [ ] jcstress 对认领、续期、栅栏、信号消费零违反。
 - [ ] 黄金样例在 Go 与 Java 两个原型上通过。
@@ -2434,19 +2444,55 @@ v1.0 的完成定义，每一项都是二元的：
 - [ ] 文档各章齐全，交叉引用有效，术语与词表一致。
 - [ ] 发布产物附 SHA-256 校验文件与签名。
 
+### 13.6 荆棘滚轮
+
+合格的定义只有一条：荆棘滚轮全部通过。它是按行为而不是按模块组织的一组测试，每道栅栏对应运行时的一句承诺，通过条件都是二元的；任何一道失败，不论其余测试通过多少，这个构建都不合格。
+
+- 标记为 `gauntlet` 的测试就是荆棘滚轮。`mvn test` 总是包含它；单独运行用 `mvn test -Dgroups=gauntlet`。
+- 除只属于一种后端的用例外，每道栅栏在 SQLite 与 PostgreSQL 上各跑一遍，也就是 13.1 节的 `runtime-on-postgres` 执行。
+- 新增或修改运行时行为时，先在这里加一道栅栏，或者改一道已有的。
+- 每道栅栏都核对 `fold(events) == projection`。
+
+| 编号 | 承诺 | 用例 | 通过条件 |
+|---|---|---|---|
+| G-01 | 进程在步骤执行中被杀，另一个进程从断点接管 | `KilledWorkerProcessTest`：启动真实的子 JVM，在第 23 步的 handler 执行中把它强杀，由测试进程接管 | 留下的状态是前 22 步有回执、第 23 步只有意图没有回执；接管后前 22 步的 handler 调用次数为 0，第 23 到 30 步各 1 次；第 23 步用的幂等键仍是 `{run_id}/23`；`RUN_STARTED` 与 `RUN_RECOVERED` 各一条 |
+| G-02 | 有回执的步骤不重做，模型的输出只取一次 | `EffectStepsTest.replaysRecordedStepsWithoutRunningTheirHandlersAgain`、`RecoveryTest.aRunWhoseWorkerDiedIsTakenOverWhenItsLeaseExpires`、`QuickStartTest.anAgentThatWaitsForAnApproval` | 挂起再唤醒、租约过期再接管之后，各步骤的 handler 与模型调用次数都是 1 |
+| G-03 | 回执丢失时按幂等性处理 | `RecoveryTest.aStepSafeToRetryThatLostItsReceiptIsRunAgain`、`RecoveryTest.aStepNotSafeToRetryThatLostItsReceiptReportsAnUnknownOutcome` | 幂等的步骤用同一个键重做；非幂等的步骤不重做，向 Agent 代码报告 `OutcomeUnknown` |
+| G-04 | 瞬时故障自愈，不重做已完成的步骤 | `RateLimitedModelCallTest.aRateLimitedCallHealsItselfWithoutRedoingTheStepsBeforeIt`、`RecoveryTest.aTransientFailureIsRetriedAfterItsBackoffUnderTheSameKey` | 30 步的任务在第 23 步被限流两次后自行完成；其余步骤各调用 1 次，第 23 步 3 次；每次重试前各有一条 `STEP_FAILED`、`TIMER_FIRED` 和 `RUN_RECOVERED`，说明运行确实挂起过又醒过来 |
+| G-05 | 重试有上限，耗尽后明确失败，进度保留 | `RateLimitedModelCallTest.aCallThatStaysRateLimitedFailsLoudlyAndKeepsTheStepsBeforeIt`、`RecoveryTest.retriesStopWhenThePolicyRunsOut` | 默认策略 3 次之后运行是 `FAILED`，错误种类 `Transient`，代码是适配器给的；前 22 步各调用 1 次且都有回执；最后一个事件是 `RUN_FAILED`，此后的扫描周期里日志不再变化 |
+| G-06 | 挂起的运行不占线程，也不占租约 | `SuspendedRunHoldsNoThreadTest` | 运行是 `SUSPENDED` 且租约为空；片段线程和它上一个 handler 的线程都已结束，等待期间没有该运行的新线程；信号到达后照常完成 |
+| G-07 | 慢的模型调用不阻塞其他运行，也不会因超过租约而被重复 | `SlowModelCallTest` | 一个模型调用被拖住两个半租期：其间另一个运行照常完成；租约没有丢，没有 `RUN_RECOVERED`，模型对这一步只被调用 1 次 |
+| G-08 | 漂移默认失败；步骤的种类、名称、顺序或数量变化判为不确定 | `EvolutionTest.aChangedToolContractIsDriftAndTheDefaultPolicyFailsTheRun`、`EvolutionTest.aRenamedStepIsNondeterminismNotDrift`、`EvolutionTest.fewerStepCallsThanRecordedIsNondeterminism` | 旧运行没有被静默走完：分别以 `Drift` 和 `Nondeterministic` 结束 |
+| G-09 | 并行步骤的结果与完成顺序无关 | `ParallelTest.branchesRunAtTheSameTimeAndAnswerInDeclarationOrder`、`ParallelTest.theFailureOfTheLowestStepIsTheOneRaised` | 分支确实同时运行，结果按声明顺序返回；两个分支都失败时，抛出的是步骤号小的那个 |
+| G-10 | 多个 worker 不重复执行；并发的事务不丢唤醒，也不共享运行 | `SeveralWorkersTest.twoWorkersShareTheQueueWithoutRunningAnythingTwice`、`PostgresStoreConcurrencyTest.claimersWorkingAtOnceNeverShareARun`、`PostgresStoreConcurrencyTest.aSignalNeverLeavesAWaitingRunStranded` | 两个 worker 分担 40 个运行，每个运行的 handler 只执行 1 次；8 个线程并发认领 240 个运行，没有一个被认领两次；信号投递与等待创建同时发生 200 轮，没有运行停在挂起。后两项只在 PostgreSQL 上运行 |
+| G-11 | 存储原样保存 JSON 文本 | `StoreConformance.jsonTextIsGivenBackAsItWasWritten`，两种后端各跑一遍 | 键的顺序、空白、数字写法和转义读回来与写入时逐字节相同 |
+
+截至 2026-12-10，11 道栅栏在两种后端上全部通过。
+
+**栅栏要在该失败的时候失败。** 新增的两道做过变异验证：让重放不再复用已记录的结果，G-01 失败；让心跳不再续租，G-07 失败，失败信息里的模型调用序列是 `[slow, quick, slow]`，正是这道栅栏要防的重复调用。8.4 节的两条加锁规则也各有一次去掉锁就复现的记录。
+
+**没有栅栏的地方。** 下面这些没有任何一道栅栏把关，不能当作已保证：
+
+- 失败的运行从断点续跑。运行一旦 `FAILED`，重新发起就是从头开始（14.1 节）。
+- 性能。每步 p99、重放耗时和 13.4 节的基准都没有测量，只有一次冒烟。
+- 13.3 节矩阵的其余各行。G-01 覆盖的是 `step.after_intent_tx` 这一行的持久状态，handler 已经启动但没有完成；它用阻塞的 handler 代替 `KillPoint`，接管者是测试进程而不是第二个子 JVM。
+- 长时间、多进程的压力，以及跨进程的取消、审批和子 Agent。
+- 令牌流、`maxTokens` 预算，以及模型适配器对错误的归类。
+
 **本章要点**
 
 - 测试分十个层级，核心是黄金样例、存储一致性套件、`fold(events) == projection` 属性测试、jcstress 和子 JVM 故障注入。
 - 47 个场景契约全部二元可判定，S-46、S-47 是 Java 版新增的；每条需求都能找到对应场景。
 - 故障注入矩阵按"已提交事务之间的间隙"枚举崩溃点，共 18 行。
 - 基准把 10.2 节的目标值原样作为阈值；JVM 的基准要说明预热方式。
-- v1.0 的完成定义是 16 项二元清单，全部勾选才算发布。
+- v1.0 的完成定义是 17 项二元清单，全部勾选才算发布。
+- 合格只有一条定义：荆棘滚轮的 11 道栅栏全部通过；没有栅栏的地方不能当作已保证。
 
 ## 14. 实施计划与风险
 
 ### 14.1 实现状态
 
-本节按 2026-12-10 的仓库状态写。`mvn test` 通过：`Store` 契约套件与运行时场景先在 SQLite 上跑一遍，再在 PostgreSQL 上各跑一遍，全部在 JDK 21 上运行。核心运行时已经可以从公共 API 在两种后端上跑通：注册、发起运行、认领与心跳、步骤执行与重放、等待与唤醒、子 Agent、并发步骤、取消、续接与关闭；换成 PostgreSQL 之后，多个进程可以共用一个数据库。
+本节按 2026-12-10 的仓库状态写。`mvn test` 通过：`Store` 契约套件、运行时场景与荆棘滚轮先在 SQLite 上跑一遍，再在 PostgreSQL 上各跑一遍，全部在 JDK 21 上运行。核心运行时已经可以从公共 API 在两种后端上跑通：注册、发起运行、认领与心跳、步骤执行与重放、等待与唤醒、子 Agent、并发步骤、取消、续接与关闭；换成 PostgreSQL 之后，多个进程可以共用一个数据库。
 
 **已实现并有测试覆盖的部分**
 
@@ -2462,6 +2508,7 @@ v1.0 的完成定义，每一项都是二元的：
 | 共用存储内核 | `JdbcStore` 把 `Store` 契约整个写一遍，协议的每条语句只有一份；`Session` 约定工作怎样跑在数据库上，`JdbcTx` 提供行锁、时钟与 JSON 参数的钩子；每个写事务先锁运行行再读时钟 | 8.1、8.4 |
 | PostgreSQL 存储 | HikariCP 连接池；`READ COMMITTED` 加行锁；认领与回收用 `SKIP LOCKED`；死锁与无法串行化时整事务重来；迁移 001 到 003，与 SQLite 成对 | 8.4、8.6、9.1 |
 | 一致性套件 | `StoreConformance` 在两种后端上各跑一遍；`PostgresStoreConcurrencyTest` 覆盖并发认领（S-22）、信号对等待、子运行结束对父运行取消、心跳对回收、并发迁移；运行时场景在 PostgreSQL 上再跑一遍 | 13.1 |
+| 荆棘滚轮 | 11 道行为栅栏（13.6 节）。新增四类此前没有断言的行为：真实的子进程在步骤执行中被强杀后由另一个进程接管；模型调用被限流后的自愈与明确失败；慢的模型调用不阻塞其他运行；挂起的运行不占线程。其余是把已有的恢复、漂移、并行与多 worker 场景标成栅栏 | 13.6 |
 
 每个端到端测试都核对 `fold(events) == projection`。执行器写出的投影行全部经过 `Journal` 的行转移方法，与折叠使用同一份代码，所以这条恒等式是靠构造成立的，不只是靠测试。
 
@@ -2496,7 +2543,8 @@ v1.0 的完成定义，每一项都是二元的：
 | 并发块里的子 Agent 分支 | `Branch` 只能声明 `LLM`、`TOOL`、`EFFECT` | v1.1 |
 | 监听器、指标、JFR 事件、日志里的运行键值、`Cipher` | 未开始 | M5 |
 | `arctl`、离线重放 | 未开始 | M5 |
-| 测试辅助 | 崩溃注入、子 JVM、jcstress、基准与黄金样例目录未开始；现有测试在进程内模拟崩溃，做法是直接写入崩溃后会留下的状态 | M2、M5 |
+| 失败运行的续接 | 运行以 `FAILED` 结束后不能从日志续跑，重新发起是一次从头开始的运行；计划提供带旧回执的分叉（`arctl runs fork`） | v1.1 |
+| 测试辅助 | 按 13.3 节矩阵逐点注入的 `KillPoint`、jcstress、基准与黄金样例目录未开始。跨进程已有一道真实的用例（13.6 节 G-01），其余崩溃场景仍在进程内模拟，做法是直接写入崩溃后会留下的状态 | M2、M5 |
 | 运行手册、多 JDK 矩阵 | 未开始；只在 JDK 21 上运行过 | M6 |
 
 ### 14.2 里程碑
@@ -2633,7 +2681,7 @@ M1 比同类估算多出约一周，因为现有存储代码里有三处会在�
 ### 15.3 参考资料
 
 - [Java 生态调研](../research/agent-runtime-survey.md)，本仓库。它是本文所有「调研 §x.y」引用的来源。
-- [Go 详细设计](../../go/docs/agent-runtime-design.md)与 [Go 调研](../../go/research/agent-runtime-survey.md)，本仓库。协议同源，通用引擎在 Go SDK 中的实现步骤在那里。
+- Go 详细设计与 Go 调研，位于同一工作区的 `go/` 下，不在本仓库里。协议同源，通用引擎在 Go SDK 中的实现步骤在那里。
 - Temporal Java：[工作流定义的约束](https://docs.temporal.io/develop/java/workflows/basics)、[版本标记](https://docs.temporal.io/develop/java/workflows/versioning)、[测试](https://docs.temporal.io/develop/java/best-practices/testing-suite)。
 - Restate：[Java SDK 文档](https://docs.restate.dev/develop/java/)、[外部事件](https://docs.restate.dev/develop/java/external-events)、[架构](https://docs.restate.dev/references/architecture)、[版本策略](https://docs.restate.dev/services/versioning)。
 - JDK：[JEP 444 虚拟线程](https://openjdk.org/jeps/444)、[JEP 491 同步不再固定载体线程](https://openjdk.org/jeps/491)、[JEP 505 到 543 结构化并发](https://openjdk.org/jeps/543)、[JEP 506 Scoped Values](https://openjdk.org/jeps/506)、[JEP 12 预览特性](https://openjdk.org/jeps/12)、[JEP 486 永久禁用 Security Manager](https://openjdk.org/jeps/486)、[JDK 版本与支持路线图](https://www.oracle.com/java/technologies/java-se-support-roadmap.html)。

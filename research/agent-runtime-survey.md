@@ -2,7 +2,7 @@
 
 > 调研日期：2026-12-10。回答两个问题：开源项目的 Agent Runtime 在 JVM 上是怎么实现的；用 Java 做一个面向 LLM Agent 的持久化运行时，可以借鉴什么、还剩什么位置。
 >
-> 本文是 [Go 版调研](../../go/research/agent-runtime-survey.md)的 Java 续篇。通用引擎的协议骨架（追加写日志、从头重跑、条件写入做归属、幂等留给下游）、Temporal 与 DBOS 等引擎在 Go SDK 中的实现步骤、LangGraph 的检查点机制，Go 版已经核实，本文不重复，只写 Java 侧的新事实、差异和 2026 年下半年出现的新项目。文中「Go 调研 §x.y」指向 Go 版调研的章节。
+> 本文是 Go 版调研（`go/research/agent-runtime-survey.md`，与本仓库并列，不在本仓库里）的 Java 续篇。通用引擎的协议骨架（追加写日志、从头重跑、条件写入做归属、幂等留给下游）、Temporal 与 DBOS 等引擎在 Go SDK 中的实现步骤、LangGraph 的检查点机制，Go 版已经核实，本文不重复，只写 Java 侧的新事实、差异和 2026 年下半年出现的新项目。文中「Go 调研 §x.y」指向 Go 版调研的章节。
 
 ## 目录
 
