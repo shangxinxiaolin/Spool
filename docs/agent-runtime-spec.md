@@ -55,8 +55,10 @@ flowchart LR
 | `api`、`api.step`、`api.control`、`api.error` | 注册 Agent、工具与模型提供方，启动运行，`Worker`、`Client`；错误种类与控制信号 | 已实现 |
 | `journal.event`、`journal.payload`、`journal.codec`、`journal.projection` | 事件信封、载荷、摘要与 `Journal.fold` 及行转移 | 已实现 |
 | `store`、`store.model`、`store.wait`、`store.error` | `Store` 是数据库边界；`Tx` 只在回调期间有效 | 已实现 |
-| `store.jdbc`、`store.sqlite` | SQLite 方言的实现 | 已实现，含迁移 001 到 003 |
-| `store.postgres`、`store.conformance` | 另一种方言与两种后端共用的一致性套件 | 未开始；存储契约的用例目前在 `SqliteStoreTest` |
+| `store.jdbc` | 两种方言共用的存储内核：整个 `Store` 契约、会话抽象、行锁与时钟的钩子 | 已实现 |
+| `store.sqlite` | SQLite 方言：一条连接、用语句开合的事务、迁移 001 到 003 | 已实现 |
+| `store.postgres` | PostgreSQL 方言：连接池、行锁、迁移 001 到 003 | 已实现 |
+| `store.conformance`（测试源码） | `Store` 契约套件，每种后端跑同一组用例 | 已实现 |
 | `internal.executor`、`internal.sched`、`internal.worker` | 执行器负责步骤编号、重放、挂起与终结；调度器负责认领、续期、回收与扫描 | 已实现 |
 | `internal.client`、`internal.runtime`、`internal.registry`、`internal.db`、`internal.id` | 控制面、运行时装配、注册表、存储执行器、UUIDv7 | 已实现 |
 | `llm`、`testing`、`arctl` | 模型接入、测试辅助、运维命令行 | `Provider` 接口已有；其余未开始 |
@@ -159,7 +161,7 @@ Java 使用 `Instant`，模型里截断到毫秒；两种方言的时间列都�
 | 等待解决 | 早到信号先入箱，挂起前在锁内复查。只解决仍在等待的步骤，只有 `SUSPENDED` 运行需要唤醒为 `PENDING`。持久退避的失败回执与重试定时器一起写入 |
 | 结束和续接 | 终态事件、结果、结束时间与关联清理同事务；续接也在该事务创建后继；子运行解决父步骤时先锁子、再锁父 |
 
-SQLite 的事务边界只有一种写法：连接保持自动提交，用语句 `BEGIN IMMEDIATE` 到 `COMMIT` 或 `ROLLBACK` 开启和结束事务，任何异常路径都显式回滚。驱动在自动提交模式下拒绝 `Connection.commit()`，默认的 `setAutoCommit(false)` 发出的又是 DEFERRED 事务，两者都不能用（调研 §3.5.2）。连接固定设置 `busy_timeout = 5000`、WAL、`synchronous = NORMAL`、`foreign_keys = ON`；驱动用 sqlite-jdbc 3.55.0.0 及以上。PostgreSQL 使用 `READ COMMITTED`、运行行锁及条件更新，认领用 `FOR UPDATE SKIP LOCKED`，租约判断用 `clock_timestamp()`。两种后端运行同一套一致性套件。
+SQLite 的事务边界只有一种写法：连接保持自动提交，用语句 `BEGIN IMMEDIATE` 到 `COMMIT` 或 `ROLLBACK` 开启和结束事务，任何异常路径都显式回滚。驱动在自动提交模式下拒绝 `Connection.commit()`，默认的 `setAutoCommit(false)` 发出的又是 DEFERRED 事务，两者都不能用（调研 §3.5.2）。连接固定设置 `busy_timeout = 5000`、WAL、`synchronous = NORMAL`、`foreign_keys = ON`；驱动用 sqlite-jdbc 3.55.0.0 及以上。PostgreSQL 使用 `READ COMMITTED`，每个写事务先锁运行行再读状态与时钟，认领用 `FOR UPDATE SKIP LOCKED`，租约判断用等锁之后的 `clock_timestamp()`；被数据库以死锁丢弃的事务整个重来。协议的语句只有一份，在 `store.jdbc` 的内核里，两种方言只提供事务、加锁、时钟与迁移脚本。两种后端运行同一套契约套件，运行时场景也在两种后端上各跑一遍。
 
 ## 6. 分阶段交付与验收
 
@@ -178,11 +180,13 @@ M1 到 M3 加退款演示合计估算 9 人周，先打通不依赖模型调用�
 
 ## 7. 实现状态与差距
 
-截至 2026-12-10，`mvn test` 通过，共 98 个测试，在 JDK 21 与 SQLite 上运行；通过公共 API 可以跑通注册、发起、执行、重放、等待、子 Agent、并发步骤、取消、续接与关闭。逐项清单见[详细设计 14.1 节](agent-runtime-design.md#141-实现状态)。
+截至 2026-12-10，`mvn test` 通过：`Store` 契约套件与运行时场景在 SQLite 与 PostgreSQL 上各跑一遍，全部在 JDK 21 上运行；通过公共 API 可以跑通注册、发起、执行、重放、等待、子 Agent、并发步骤、取消、续接与关闭。逐项清单见[详细设计 14.1 节](agent-runtime-design.md#141-实现状态)。
 
-- **已实现**：公共 API 与 `RunContext` 的全部步骤方法（`txEffect` 除外）；17 种事件、折叠与行转移；SQLite 存储的事务、迁移、认领、租约、栅栏、信号、定时器、审批与取消；执行器的片段生命周期、重放校验、在途策略、重试退避、并发块与子 Agent；四类线程与关闭排空。
+- **已实现**：公共 API 与 `RunContext` 的全部步骤方法（`txEffect` 除外）；17 种事件、折叠与行转移；SQLite 存储的事务、迁移、认领、租约、栅栏、信号、定时器、审批与取消；PostgreSQL 存储的连接池、行锁、`SKIP LOCKED` 认领、死锁重试与成对的迁移；两种后端共用的一致性套件；执行器的片段生命周期、重放校验、在途策略、重试退避、并发块与子 Agent；四类线程与关闭排空。
 - **已修的原有缺陷**：`migrate` 只执行脚本的第一条语句；`runs` 插入的参数与列错位；`step_results` 的占位符数量；`Payloads.Scheduled` 在字段赋值前调用访问器；JSON 把缺失的键解成 `null` 值；子运行结束不解决父步骤；对终态的父运行追加事件。
-- **尚未开始**：PostgreSQL 后端与一致性套件、模型提供方适配器与令牌流、`TxEffect` 与 `maxTokens` 的强制、并发块里的子 Agent 分支、监听器与指标、`arctl` 与离线重放、崩溃注入与子 JVM 等测试辅助、多 JDK 矩阵。
+- **尚未开始**：模型提供方适配器与令牌流、`TxEffect` 与 `maxTokens` 的强制、并发块里的子 Agent 分支、监听器与指标、`arctl` 与离线重放、崩溃注入与子 JVM 等测试辅助、多 JDK 矩阵。
+- **多进程的结论还不完整**：并发的正确性目前由同一 JVM 内交错的事务与多个运行时验证，真正的子 JVM 崩溃注入与跨进程压力测试未开始。
+- **PostgreSQL 的步骤开销只做过冒烟测量**：本机同机，单个 worker 顺序执行 1,000 个空操作 `effect`，平均每步约 3 毫秒，同一负载下 SQLite 约 1.2 毫秒。这是平均值而不是 p99，也不是 13.4 节的基准 B-1；每步 p99 不高于 20 毫秒的目标值尚未验证。
 
 ## 8. 文档索引
 

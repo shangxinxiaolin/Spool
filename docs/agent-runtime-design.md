@@ -328,8 +328,10 @@ flowchart LR
 | `api`、`api.config`、`api.step`、`api.control`、`api.error` | `Runtime`、`RunContext`、选项记录、`Worker`、`Client`，以及错误与控制信号类型 | 不直接访问数据库 | 已实现 |
 | `journal.event`、`journal.payload`、`journal.codec`、`journal.projection` | 事件信封、载荷、错误、摘要与 `Journal.fold` 及其行转移 | 不依赖 SQL、调度或模型适配器 | 已实现 |
 | `store`、`store.model`、`store.wait`、`store.error` | `Store` 是数据库边界；`Tx` 仅在回调期间有效 | 不包含业务语义 | 已实现 |
-| `store.jdbc`、`store.sqlite` | SQLite 方言的实现：事务、迁移、认领、日志、等待 | — | 已实现 |
-| `store.postgres`、`store.conformance` | 另一种方言；两个后端共用的一致性套件 | — | 未开始 |
+| `store.jdbc` | 两种方言共用的存储内核：`JdbcStore` 把 `Store` 契约整个写一遍，`Session` 约定工作怎样跑在数据库上，`JdbcTx` 提供语句以及行锁、时钟、JSON 参数的钩子；`run`、`wait`、`journal` 子包是协议的全部语句 | 不包含方言特有的事务、加锁与迁移脚本 | 已实现 |
+| `store.sqlite` | SQLite 方言：一条连接的 `SqliteSession`、用语句开合事务的 `SqliteTx`、迁移 001 到 003 | — | 已实现 |
+| `store.postgres` | PostgreSQL 方言：HikariCP 连接池上的 `PostgresSession`、`FOR UPDATE` 与 `clock_timestamp()` 的 `PostgresTx`、迁移 001 到 003 | — | 已实现 |
+| `store.conformance`（测试源码） | `Store` 契约套件，每种后端通过一个子类跑同一组用例 | 不进入发布 jar | 已实现 |
 | `internal.executor` 及其 `step`、`handler`、`parallel`、`support` 子包 | 一个运行片段：步骤编号、重放、描述符校验、挂起与终结；各步骤种类、handler 线程、并发块 | 不做认领与定时，不直接执行 SQL | 已实现 |
 | `internal.sched`、`internal.worker` | 认领循环、心跳、回收、定时器与截止扫描；`Worker` 接口的实现 | 不解释 Agent 代码 | 已实现 |
 | `internal.client`、`internal.runtime`、`internal.registry` | 控制面、运行时装配、已注册代码的登记 | — | 已实现 |
@@ -414,7 +416,7 @@ sequenceDiagram
 | 运行时 JDK | 21 到 27 | 在 21 上编译，在全部受支持的 JDK 上运行（NFR-14） |
 | 并发 | JDK 虚拟线程（JEP 444）、平台线程池、`java.util.concurrent` | 不用 `StructuredTaskScope` 与 ScopedValue 的继承，它们在 27 及之前是预览，或者只经预览 API 生效（调研 §2.3.3、§2.3.4） |
 | 嵌入式存储 | SQLite，Xerial `sqlite-jdbc` | 当前依赖；升到 3.55.0.0（14.1 节） |
-| 多 worker 存储 | PostgreSQL，pgJDBC | 后续接入；42.6 起已做虚拟线程适配（调研 §3.5.4） |
+| 多 worker 存储 | PostgreSQL，pgJDBC 42.7.13 与 HikariCP 7.1.0 | 已实现；42.6 起已做虚拟线程适配（调研 §3.5.4） |
 | JSON | 自写的 `journal.codec`，零依赖 | 它在字符串转义与键排序上符合 RFC 8785，并且区分缺字段与显式 null（调研 §3.5.6） |
 | 载荷、摘要与时间 | `Instant`（毫秒精度）、规范化 JSON 的 SHA-256 | 跨语言只对齐线格式（4.5 节） |
 | 日志 | SLF4J API | 核心唯一的运行时依赖；不绑定日志实现 |
@@ -603,9 +605,9 @@ stateDiagram-v2
 
 ### 4.5 标识、时间与编码约定
 
-**标识。** `run_id`、`signal_id`、`timer_id`、`approval_id` 都是 UUIDv7，由运行时在 Java 侧生成，数据库不生成。UUIDv7 的高位是毫秒时间，新行总是追加在索引右端，`(run_id, seq)` 这类主键不会产生随机位置的页分裂；代价是标识符可被读出创建时间，以及调用方重试时需要自行复用同一个 `signal_id`。JDK 26 才内置 `UUID.ofEpochMillis`（调研 §3.5.7），Java 21 上由运行时按 RFC 9562 自己生成：48 位毫秒时间戳加 74 位随机位，同一毫秒内用计数器保证单调。标识在 PostgreSQL 中存为 `uuid`，在 SQLite 中存为 `TEXT`。
+**标识。** `run_id`、`signal_id`、`timer_id`、`approval_id` 都是 UUIDv7，由运行时在 Java 侧生成，数据库不生成。UUIDv7 的高位是毫秒时间，新行总是追加在索引右端，`(run_id, seq)` 这类主键不会产生随机位置的页分裂；代价是标识符可被读出创建时间，以及调用方重试时需要自行复用同一个 `signal_id`。JDK 26 才内置 `UUID.ofEpochMillis`（调研 §3.5.7），Java 21 上由运行时按 RFC 9562 自己生成：48 位毫秒时间戳加 74 位随机位，同一毫秒内用计数器保证单调。标识在两种数据库中都存为 `TEXT`：`Runtime.start` 允许调用方自己给 `id`，测试与外部系统会用不是 UUID 的名字，存成 `uuid` 等于收紧公共 API。文本键比 16 字节的 `uuid` 长，对一个按 `run_id` 逐行访问的负载可以接受。
 
-**时间。** 一律使用 UTC，精度为毫秒，Java 模型里是截断到毫秒的 `Instant`。比较与到期判断全部取数据库时钟（F5），worker 的时钟只用于日志和指标。SQLite 的时间列是整数 epoch 毫秒，数据库时钟取 `CAST(unixepoch('subsec') * 1000 AS INTEGER)`（需要 SQLite 3.42 及以上）；PostgreSQL 取 `clock_timestamp()`。事件载荷里的时间字段是 RFC 3339 文本。
+**时间。** 一律使用 UTC，精度为毫秒，Java 模型里是截断到毫秒的 `Instant`。比较与到期判断全部取数据库时钟（F5），worker 的时钟只用于日志和指标。SQLite 的时间列是整数 epoch 毫秒，数据库时钟取 `CAST(unixepoch('subsec') * 1000 AS INTEGER)`（需要 SQLite 3.42 及以上）；PostgreSQL 取 `TRUNC(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT`。事件载荷里的时间字段是 RFC 3339 文本。
 
 **编码。** 载荷一律是 JSON，以 UTF-8 存放。摘要使用的规范化 JSON 有三条规则：
 
@@ -820,7 +822,7 @@ Java 版比 Go 版多一条容易被忽视的来源：集合的迭代顺序。�
 | 规则 | 内容 |
 |---|---|
 | F1 | 执行器写入先锁运行行，再以锁后数据库时间 `t` 校验 `owner_epoch`、`owner_id`、`status = 'RUNNING'` 和 `lease_until > t`。任何一项不符即回滚并抛 `LeaseLostException`。已准入的短事务可持锁提交，即使提交时刚过期；下一笔事务必须重新准入 |
-| F2 | 控制面写入（信号、审批决定、取消请求）与子运行终态对父步骤的解决不需要租约，以 `writer_epoch = 0` 追加事件，不改写已有回执与执行型步骤的结果，也不改动运行的所有权；它们可以在运行非终态时做一次带条件的解决（把仍处于 `waiting` 的步骤置为 `succeeded`），并仅在运行处于 `SUSPENDED` 时将其置为 `PENDING` |
+| F2 | 控制面写入（信号、审批决定、取消请求）与子运行终态对父步骤的解决不需要租约，以 `writer_epoch = 0` 追加事件，不改写已有回执与执行型步骤的结果，也不改动运行的所有权；它们可以在运行非终态时做一次带条件的解决（把仍处于 `waiting` 的步骤置为 `succeeded`），并仅在运行处于 `SUSPENDED` 时将其置为 `PENDING`。在 PostgreSQL 上，它们与执行器的写入一样先锁运行行再读状态与时钟（8.4 节） |
 | F3 | 租约续期是带栅栏的条件更新；条件更新影响零行才算租约丢失，此时立即停止该运行并中断它的片段线程；存储错误（连接失败、`SQLITE_BUSY`）不算，在租约到期之前持续重试续期。停止时 handler 已经拿到结果，仍然尝试一次带栅栏的回执事务，被拒绝才丢弃 |
 | F4 | 认领是一条原子语句或 `BEGIN IMMEDIATE` 事务：`owner_epoch = owner_epoch + 1`，写入 `lease_until`，`attempt + 1` |
 | F5 | 租约写入和心跳在 PostgreSQL 行锁取得后单独读取 `clock_timestamp()`；不用可能早于等锁结束时间的事务起点 `now()`。SQLite 在 `BEGIN IMMEDIATE` 成功后读取数据库时钟。本次准入和续期使用同一读数；等于截止时间即过期 |
@@ -1106,7 +1108,7 @@ if (ctx.patch("add-summary")) {
 | 后端 | 平台线程数 | 说明 |
 |---|---|---|
 | SQLite | 1 | `SqliteStore` 只有一条连接，所有访问本来就要串行；一个线程就够了 |
-| PostgreSQL | 等于 HikariCP 的 `maximumPoolSize` | 每个线程同一时刻持有一条连接；池与线程数相等，线程不会在等连接 |
+| PostgreSQL | 等于连接池大小，即 `Store.ioParallelism()` | 每个线程同一时刻持有一条连接。调度循环直接调用 `Store`，与执行器线程共用同一个连接池；一个事务只持有连接几毫秒 |
 
 三条规则：
 
@@ -1559,26 +1561,30 @@ public interface Store extends AutoCloseable {
 - **到期类方法不接收 worker 的时间**，SQL 内部使用数据库时钟。
 - **回调内不得再调用 `Store`**（6.3 节）。
 
-一致性测试套件位于 `store.conformance`，对两种方言运行同一组用例，覆盖：并发认领互斥、过期纪元被拒、过期租约不给续期、信号恰好一次消费、等待与解决互斥、`fold(events) == projection`、崩溃点前后的事务原子性、`Tx` 句柄在回调外失效、回调内嵌套存储调用被拒。任何一方言的实现都必须通过整套测试才算符合契约。
+一致性测试套件 `StoreConformance` 位于测试源码的 `store.conformance` 包，`SqliteStoreTest` 与 `PostgresStoreTest` 各继承它一次，于是同一组用例在两种方言上各跑一遍。它只通过 `Store` 接口访问后端，覆盖：行的插入、默认值与幂等键；JSON 文本原样往返；不是 JSON 的内容被拒；认领、排序与 `RUN_STARTED` / `RUN_RECOVERED`；挂起之后只有挂起它的所有者能结束运行；租约回收与纪元递增；心跳不给过期的租约续期；栅栏拒绝过期的所有者且不运行回调；回执与事件同一事务提交，回调抛出则全部回滚；`Tx` 句柄在回调之外失效；定时器到点后解决等待并唤醒运行。
+
+只有在多个事务真正交错时才会暴露的性质，放在 PostgreSQL 专属的 `PostgresStoreConcurrencyTest` 里。SQLite 上一次只有一个写事务，这些结论在那里是构造出来的，不是测出来的：多 worker 并发认领不共享运行（S-22）；信号投递与等待创建同时发生，运行不会挂在信号旁边，去掉投递时的行锁第一轮就复现；子运行结束与父运行取消同时发生，两个事务都完成；心跳与回收同时碰上一个到期的租约，恰好一方得手；两个进程同时迁移，后者等前者。运行时的端到端场景另通过 `-Dspool.test.store=postgres` 在 PostgreSQL 上再跑一遍（13.1 节）。任何一方的实现都必须通过整套测试才算符合契约。
 
 | 能力 | SQLite | PostgreSQL |
 |---|---|---|
-| 版本要求 | 3.42 及以上（`unixepoch('subsec')`），开 WAL | 14 及以上，生产用受支持版本 |
-| JSON 列 | `TEXT`，存 JSON 文本，带 `json_valid` 检查 | `JSONB` |
+| 版本要求 | 3.42 及以上（`unixepoch('subsec')`），开 WAL | 14 及以上，生产用受支持版本；数据库编码必须是 `UTF8` |
+| JSON 列 | `TEXT`，存 JSON 文本，带 `json_valid` 检查 | `JSON`：同样校验合法性，但原样保存文本 |
+| JSON 参数 | `?` | `?::json`，文本参数由服务器按 JSON 读入 |
 | 布尔列 | `INTEGER`，取 0 或 1 | `BOOLEAN` |
 | 时间戳 | `INTEGER`，UTC epoch 毫秒 | `BIGINT`，UTC epoch 毫秒 |
-| 数据库时钟 | `CAST(unixepoch('subsec') * 1000 AS INTEGER)` | `clock_timestamp()` |
+| 数据库时钟 | `CAST(unixepoch('subsec') * 1000 AS INTEGER)` | 截断到毫秒的 `clock_timestamp()` |
 | 行锁 | 没有 `FOR UPDATE`，靠 `BEGIN IMMEDIATE` 的库级写锁 | `SELECT ... FOR UPDATE` |
 | 并发认领 | 串行，一次一个 worker | `FOR UPDATE SKIP LOCKED`，多 worker 并行 |
+| 迁移互斥 | `BEGIN IMMEDIATE` | 事务级咨询锁 |
 | 连接 | 进程内一条 | HikariCP 连接池 |
 | 通知 | 无，只有轮询 | `LISTEN` 与 `NOTIFY`，v1.1 优化 |
 | 适用部署 | 单进程，单 worker | 多 worker 横向扩展 |
 
-**设计理由。** 让两种方言共用一个接口和一套一致性测试，保证协议只写一遍，PostgreSQL 路径不会悄悄拥有不同的语义；代价是接口只能取两种方言能力的交集，例如 SQLite 上认领必须退化成整库串行，这是 P6 的直接后果。与 Go 版的一处不同：Go 设计的 PostgreSQL 时间戳是 `TIMESTAMPTZ`，本版两种方言统一用整数毫秒，与现有 `001_init.sql` 和 Go 原型的实际做法一致，省掉一层时区换算。
+**设计理由。** 让两种方言共用一个接口和一套一致性测试，保证协议只写一遍，PostgreSQL 路径不会悄悄拥有不同的语义；代价是接口只能取两种方言能力的交集，例如 SQLite 上认领必须退化成整库串行，这是 P6 的直接后果。实现时协议代码也只写了一遍：`store.jdbc` 的内核只通过 `Session` 与 `JdbcTx` 上的几个钩子接触方言，`store.sqlite` 与 `store.postgres` 各自只剩事务、加锁、时钟与脚本。与 v1.0 的表格有三处不同：Go 设计的 PostgreSQL 时间戳是 `TIMESTAMPTZ`，本版两种方言统一用整数毫秒，与现有 `001_init.sql` 和 Go 原型的实际做法一致，省掉一层时区换算；JSON 列用 `json` 而不是 `jsonb`，因为重放要把步骤输出原样还给 Agent 代码，而 `jsonb` 读回时会重排键、去掉空白、改写数字；标识列用 `TEXT` 而不是 `uuid`，因为公共 API 接受调用方给的任意 `id`。
 
 ### 8.2 表结构
 
-列名以存储契约为准，可以增加列，不能改名。权威的 DDL 是 `src/main/resources/io/github/shangxinxiaolin/spool/store/sqlite/001_init.sql`（现有）；PostgreSQL 的 DDL 与它逐表对应，类型按 8.1 节的表替换。
+列名以存储契约为准，可以增加列，不能改名。权威的 DDL 是 `src/main/resources/io/github/shangxinxiaolin/spool/store/sqlite/001_init.sql`（现有）；PostgreSQL 的 DDL 与它逐表对应，类型按 8.1 节的表替换。脚本在 `store/postgres/migrations/`，与 SQLite 的三个版本一一成对；`PairedMigrationsTest` 检查两边的版本号与文件名相同，防止一方言落后。
 
 | 表 | 列 | 职责 |
 |---|---|---|
@@ -1651,11 +1657,19 @@ try (SqliteTx tx = SqliteTx.beginImmediate(connection)) {   // 执行 BEGIN IMME
 
 ### 8.4 PostgreSQL 事务
 
-PostgreSQL 使用默认的 `READ COMMITTED`，不提高隔离级别。并发正确性不依赖快照，而依赖两件事：`withRun` 开头的 `SELECT ... FOR UPDATE` 锁住运行行，以及每条 UPDATE 都带 `owner_epoch`、`owner_id`、`status` 或 `state` 的条件谓词。认领使用 `FOR UPDATE SKIP LOCKED` 加一条 `UPDATE ... RETURNING`，多个 worker 因此可以同时认领而互相不等待，见 9.1 节。
+PostgreSQL 使用默认的 `READ COMMITTED`，不提高隔离级别。并发正确性不依赖快照，而依赖三件事：
+
+- **先锁后读。** 每一个写事务，不论持有租约与否，第一条语句都是锁住它要处理的运行行（`SELECT ... FOR UPDATE`），随后才读状态、决定写什么。SQLite 上这条纪律是免费的：`BEGIN IMMEDIATE` 已经把别的写者挡在外面。在 PostgreSQL 上省掉它就会出错：投递信号的事务若不加锁地读到运行还是 `RUNNING`，就不去唤醒它，而运行此刻正在另一个事务里决定挂起，结果是运行停在 `SUSPENDED`，信号躺在收件箱里。
+- **条件更新。** 每条 UPDATE 都带 `owner_epoch`、`owner_id`、`status` 或 `state` 的谓词。`FOR UPDATE` 等到锁之后读到的是最新提交的行，谓词因此不会落在过时的状态上。
+- **认领与回收不排队。** 认领用 `FOR UPDATE SKIP LOCKED` 选出并锁住候选，再用一条 `UPDATE ... RETURNING` 完成认领，多个 worker 因此可以同时认领而互相不等待，见 9.1 节；回收器同样跳过正被别的事务持有的行，留给下一轮。
+
+读事务用 `REPEATABLE READ READ ONLY`。`READ COMMITTED` 下每条语句各取一个快照，`loadJournal` 的两条语句，运行行与全部步骤行，就不再来自同一时刻。
+
+**死锁与重试。** 跨运行的事务没有统一的锁序：父运行取消时先持有父行再去改子行，子运行结束时先持有子行再去改父步骤与父行，两者同时发生就会互相等待；截止扫描与级联取消之间也有同样的反转。实现不为这些路径规定全序，而是由 `PostgresSession` 兜底：数据库以 SQLSTATE 类 `40`（死锁 `40P01`、无法串行化 `40001`）丢弃事务时，整个事务重来，最多四次。代价是偶尔多等一个 `deadlock_timeout`（默认 1 秒）；好处是各事务保持简单，而且不必证明已经找全了所有的锁序反转。它能成立是因为事务内的工作只经由它的 `Tx` 落笔，`Store.withRun` 的契约因此写明：回调可能被运行不止一次。不做重试时结果仍然正确，只是输掉死锁的那个运行要等租约过期后才被接管。
 
 驱动是 pgjdbc 42.7 及以上，连接池是 HikariCP 7.1.0 及以上，两者都已做虚拟线程适配（调研 §3.5.4）。即便如此，来自片段的调用仍然经存储执行器：一方面保持两种后端的线程模型一致，另一方面 JDK 21 上 pgjdbc 残留的 `synchronized` 仍然存在。JDBC 的事务 API 在这条路径上照常使用（`setAutoCommit(false)` 加 `commit()`），因为经过连接池的连接本来就该这样管理。
 
-租约与到期判断用 `clock_timestamp()`，不用 `now()`：后者取事务开始时间，在等锁之后可能已经过时（F5）。
+租约与到期判断用 `clock_timestamp()`，不用 `now()`：后者取事务开始时间，在等锁之后可能已经过时（F5）。`PostgresTx` 在每次等到行锁之后丢弃已读的时钟，下一次 `dbNow()` 重新读取；同一事务里此后的时间戳与比较都用这一个读数，直到下一次等锁。
 
 ### 8.5 载荷上限与大对象
 
@@ -1664,6 +1678,8 @@ PostgreSQL 使用默认的 `READ COMMITTED`，不提高隔离级别。并发正�
 **防止多轮对话的平方级存储膨胀。** 在典型的多轮 Agent 循环中，每轮 `llm` 都会传入不断增长的完整对话历史。若每一步都把全量 `input` 写进 `step_results.input`，既产生平方级的写放大，也很快触发 1 MiB 上限。因此默认配置（`recordStepInput = false`）下，`STEP_SCHEDULED` 只写入 `input_digest`，`step_results.input` 保持空；重放时由 Agent 代码自然构造输入，不需要从投影读取输入，只需要回填 `output` 与 `error`。仅在调试排查且显式开启 `recordStepInput = true` 时才写入全量输入，此时受 `maxPayloadBytes` 约束。
 
 校验位置有五处，都在写入之前：`Runtime.start` 检查运行输入，`continueAsNew` 检查后继输入，步骤 API 入口检查步骤输入（开启 `recordStepInput` 时），回执事务之前检查 handler 的输出，`addSignal` 之前检查信号载荷。校验失败时不会写任何事件，步骤 API 抛出 `PayloadTooLargeException`（kind 为 `Validation`），它不可重试，运行因此以 `FAILED` 结束，而不是留下一行超限的数据。拒绝而不是截断，因为截断后的输出对重放没有意义。
+
+**两种转义在边界上拒绝。** JSON 允许 `\u0000` 转义和不成对的代理项转义，PostgreSQL 的 `json` 类型却都不接受。这样的输出若放行到回执事务，步骤在那个后端上永远拿不到回执，运行会被反复重放。所以 `RawJson` 对两者一律抛出 `IllegalArgumentException`，上层按 `Validation` 失败处理；SQLite 部署因此同样拒绝它们，两种后端的差别不外露给 Agent 代码。
 
 更大的内容走 v1.1 的对象存储：handler 自己把内容写到对象存储，再以内联载荷记录引用。
 
@@ -1677,9 +1693,9 @@ PostgreSQL 使用默认的 `READ COMMITTED`，不提高隔离级别。并发正�
 - **展开与收缩**：改列分三步，先增加新列并双写，再回填历史行，最后在后续版本删除旧列。删除至少留出一个发布周期。存储契约本身也遵守这一条：只增加列，不改名。
 - **显式执行**：迁移只由 `Store.migrate()` 或 `arctl migrate` 触发，worker 启动时不做迁移。启动时只做检查：读取 `schema_migrations` 的最大版本，低于 jar 支持的最低版本或高于它知道的最高版本，都拒绝启动并打印需要的命令。
 
-`migrate()` 的实现要求：每个文件记录 SHA-256 校验和，已应用的文件校验和不符时拒绝执行并报出是哪一个文件；整个迁移过程在一个 `BEGIN IMMEDIATE` 事务里完成，两个进程同时迁移时后者等前者提交，然后发现版本已到，直接返回；已经处于最新版本时是空操作。仓库现有的 `migrate()` 直接执行建表语句再插入版本 1，第二次调用会因为表已存在而失败，也没有校验和（14.1 节）。
+`migrate()` 的实现要求：每个文件记录 SHA-256 校验和，已应用的文件校验和不符时拒绝执行并报出是哪一个文件；整个迁移过程在一个事务里完成，两个进程同时迁移时后者等前者提交，然后发现版本已到，直接返回；已经处于最新版本时是空操作。SQLite 的事务是 `BEGIN IMMEDIATE`，它本身就是那把锁；PostgreSQL 没有等价的整库写锁，迁移事务开头取一把事务级咨询锁（`pg_advisory_xact_lock`），效果相同。校验和按把换行统一为 LF 之后的内容计算，Windows 上检出与 Linux 上检出打包出同一份脚本。
 
-每个迁移文件在 SQLite 与 PostgreSQL 下的版本号必须成对出现，一致性测试会检查两个目录的文件名集合相同，防止一方言落后。
+每个迁移文件在 SQLite 与 PostgreSQL 下的版本号成对出现，`PairedMigrationsTest` 检查两边的版本号与文件名相同，防止一方言落后。
 
 ### 8.7 保留与归档
 
@@ -1716,7 +1732,9 @@ PostgreSQL 使用持续归档加时间点恢复。两种方式都要求 `schema_
 
 **本章要点**
 
-- 两种方言共用 `Store`、`Tx` 与 `store.conformance`；时间戳统一为整数毫秒。
+- 两种方言共用 `Store`、`Tx` 与 `store.conformance`，协议代码也只写了一份；时间戳统一为整数毫秒。
+- 每个写事务先锁运行行，再读数据库时钟；在 PostgreSQL 上省掉这一步，信号会留在收件箱里而运行一直挂着。
+- PostgreSQL 上被数据库丢弃的事务整个重来，所以事务内的工作只经由它的 `Tx` 落笔。
 - SQLite 的事务边界只有一种写法：连接保持 `autoCommit = true`，用语句开启和结束事务，任何路径都显式回滚；`Tx` 句柄在回调结束后失效由实现强制。
 - 每个执行型步骤恰好两个写事务；等待创建、信号消费、审批解决、子运行创建与终态转移各自整体原子。
 - `step_results` 要补三列才能让折叠恒等式逐字段成立；迁移带校验和、显式执行、重复执行是空操作。
@@ -1758,7 +1776,7 @@ SQLite 是单写者：同一时刻只有一个写事务能进行。正确性不�
 
 状态只有三种：`pending`、`fired`、`cancelled`。扫描器每 `timerPollInterval` 运行一次，默认 1 秒，每次调用 `fireDueTimers`，处理一批到期的定时器（默认最多 100 条）。为避免多 worker 争抢同一批行并杜绝与取消、截止事务的死锁，每条定时器的处理事务严格遵守**先锁 `runs` 行、再更新 `timers` 行**的锁序：
 
-- PostgreSQL 侧用 `SELECT ... FROM timers t JOIN runs r ON r.run_id = t.run_id WHERE t.state = 'pending' AND t.fire_at <= clock_timestamp() ORDER BY t.fire_at LIMIT $1 FOR UPDATE OF r SKIP LOCKED` 挑出并锁住一批未被其他进程锁住的 `runs` 行，既避免多进程惊群，又保证与 `RUN_CANCELLED`、截止扫描的锁序一致；SQLite 侧直接由 `BEGIN IMMEDIATE` 串行化。
+- PostgreSQL 侧先不加锁地读出一批到期的定时器，再逐条在各自的事务里处理：事务的第一条语句用 `SELECT ... FOR UPDATE` 锁住定时器所属的 `runs` 行，等正在取消这个运行、正在结束它或另一个扫描器的那个事务放手；随后把定时器从 `pending` 条件更新为 `fired`，影响零行就跳过。锁序始终是先 `runs` 后 `timers`。SQLite 侧直接由 `BEGIN IMMEDIATE` 串行化。
 - 取得 `runs` 行锁后按固定顺序做五件事：检查 `runs.status`，若运行已进入终态，直接把该定时器置为 `cancelled` 后提交（绝不复活终态运行）；条件更新 `timers` 从 `pending` 改为 `fired`（影响零行则跳过）；追加 `TIMER_FIRED`（带 `step_seq` 与 `kind`）；执行上表的到点动作（均带 `WHERE state = 'waiting'` 条件）；仅当上一步确实生效且 `runs.status = 'SUSPENDED'` 时，才将运行置为 `PENDING` 且 `wakeup_at = db_now()`。
 
 定时器精度等于扫描间隔加认领轮询间隔：到点之后先等扫描器发现，再等认领循环取走。目标值是定时器路径的唤醒延迟 p99 不高于扫描间隔加轮询间隔，默认参数下为 1.25 秒；信号路径不经过扫描器，目标值是 p99 不高于 2 倍轮询间隔。
@@ -2055,7 +2073,7 @@ v1 没有内置的主体模型。`Client` 是进程内 API，拿到它就能发�
 
 ### 11.5 供应链
 
-- **最小依赖**：核心的运行时依赖只有两个，`org.slf4j:slf4j-api` 与 `org.xerial:sqlite-jdbc`；PostgreSQL 后端另有 `org.postgresql:postgresql` 与 `com.zaxxer:HikariCP`。每个直接依赖记入依赖清单并写明理由与许可证。工具 handler 引入的依赖同样适用，因为它们在进程内运行。
+- **最小依赖**：运行时的直接依赖是 `org.slf4j:slf4j-api`、`org.xerial:sqlite-jdbc`、`org.postgresql:postgresql`（42.7.13，BSD-2-Clause）与 `com.zaxxer:HikariCP`（7.1.0，Apache-2.0）；测试另有 `org.testcontainers:testcontainers-postgresql`（2.0.5，MIT）。两个后端在同一个 jar 里，只用 SQLite 的应用会多带 pgjdbc 与 HikariCP，拆成多模块留到准备发布时。每个直接依赖记入依赖清单并写明理由与许可证。工具 handler 引入的依赖同样适用，因为它们在进程内运行。
 - **版本钉住**：`pom.xml` 随仓库提交，发布构建不允许 `SNAPSHOT` 依赖与 `dependencyManagement` 之外的版本覆盖。Maven Central 上发布的 pom 记录全部依赖版本，相当于内嵌的依赖清单。
 - **漏洞扫描**：每次合并请求与每日定时任务各运行一次依赖与 JDK 的漏洞扫描，存在可达且已有修复版本的漏洞时阻断发布。JDK 本身也在扫描范围内：旧补丁版本的 JDK 可能带着已知漏洞。
 - **发布溯源**：在 CI 中构建，记录 JDK 与全部依赖版本，产物附 SHA-256 校验文件与签名。`arctl` 与运行时库同源构建。
@@ -2067,7 +2085,7 @@ v1 没有内置的主体模型。`Client` 是进程内 API，拿到它就能发�
 - Agent 代码与工具 handler 是受信任的进程内代码，运行时不沙箱也沙箱不了；数据库是信任锚；模型与工具返回的内容是不受信任的输入。
 - 静态加密只覆盖内容列，标识与状态保持明文；密钥来自环境或密钥管理服务，永不放进载荷。
 - v1 不做认证，嵌入应用负责；审批决定只被接受一次做进了存储层。
-- 核心只有两个运行时依赖；默认无遥测；发布物不含预览特性。
+- 运行时依赖只有四个，各有明确用途：日志门面、两个 JDBC 驱动、一个连接池；默认无遥测；发布物不含预览特性。
 
 ## 12. 可观测性与调试
 
@@ -2268,7 +2286,7 @@ public final class KillPoint {
 | lint | `-Xlint:all -Werror`（现有 pom 已开）、格式检查、字节码扫描（class 主版本不超过 65） | 是 |
 | unit | `mvn test`，JDK 21 | 是 |
 | golden | 黄金样例 | 是 |
-| conformance | `store.conformance` 分别对 SQLite 与 PostgreSQL 运行，PostgreSQL 用 Testcontainers（需要 Docker） | 是 |
+| conformance | `mvn test` 一条命令：`Store` 契约套件与 PostgreSQL 专属的并发用例，加上运行时场景在两种后端上各跑一遍（`runtime-on-postgres` 执行）。PostgreSQL 由 Testcontainers 提供，需要 Docker；或由 `SPOOL_TEST_POSTGRES_URL` 指定。本机没有时跳过，`CI` 环境下跳过即失败 | 是 |
 | jdk-matrix | unit 与 conformance 的 SQLite 部分，JDK 25 与 27 | 是 |
 | determinism | 重放确定性测试与属性测试，固定随机种子的回归集 | 是 |
 | fault | 13.3 节矩阵，每个注入点一个用例 | 是 |
@@ -2428,7 +2446,7 @@ v1.0 的完成定义，每一项都是二元的：
 
 ### 14.1 实现状态
 
-本节按 2026-12-10 的仓库状态写。`mvn test` 通过，全部测试在 SQLite 与 JDK 21 上运行。SQLite 单进程的核心运行时已经可以从公共 API 跑通：注册、发起运行、认领与心跳、步骤执行与重放、等待与唤醒、子 Agent、并发步骤、取消、续接与关闭。
+本节按 2026-12-10 的仓库状态写。`mvn test` 通过：`Store` 契约套件与运行时场景先在 SQLite 上跑一遍，再在 PostgreSQL 上各跑一遍，全部在 JDK 21 上运行。核心运行时已经可以从公共 API 在两种后端上跑通：注册、发起运行、认领与心跳、步骤执行与重放、等待与唤醒、子 Agent、并发步骤、取消、续接与关闭；换成 PostgreSQL 之后，多个进程可以共用一个数据库。
 
 **已实现并有测试覆盖的部分**
 
@@ -2441,6 +2459,9 @@ v1.0 的完成定义，每一项都是二元的：
 | 线程 | 片段、handler、存储执行器与调度循环分属四类线程；存储执行器拒绝回调内的嵌套调用；handler 的超时、放弃与宽限期 | 6.1 到 6.6 |
 | 调度与关闭 | 每个循环一个平台线程；优先级加防饥饿；并发上限；关闭时先排空再放弃，不取消运行 | 9.1、9.4、9.5、6.8 |
 | 控制 | 同进程的取消直接通知片段；其他进程的请求在下一次扫描（默认 1 秒）或下一次带栅栏写入时生效 | 5.10 |
+| 共用存储内核 | `JdbcStore` 把 `Store` 契约整个写一遍，协议的每条语句只有一份；`Session` 约定工作怎样跑在数据库上，`JdbcTx` 提供行锁、时钟与 JSON 参数的钩子；每个写事务先锁运行行再读时钟 | 8.1、8.4 |
+| PostgreSQL 存储 | HikariCP 连接池；`READ COMMITTED` 加行锁；认领与回收用 `SKIP LOCKED`；死锁与无法串行化时整事务重来；迁移 001 到 003，与 SQLite 成对 | 8.4、8.6、9.1 |
+| 一致性套件 | `StoreConformance` 在两种后端上各跑一遍；`PostgresStoreConcurrencyTest` 覆盖并发认领（S-22）、信号对等待、子运行结束对父运行取消、心跳对回收、并发迁移；运行时场景在 PostgreSQL 上再跑一遍 | 13.1 |
 
 每个端到端测试都核对 `fold(events) == projection`。执行器写出的投影行全部经过 `Journal` 的行转移方法，与折叠使用同一份代码，所以这条恒等式是靠构造成立的，不只是靠测试。
 
@@ -2460,12 +2481,16 @@ v1.0 的完成定义，每一项都是二元的：
 | 子运行的归属 | 未规定 | 进入子 Agent 的队列，继承会话、优先级与预算 | 7.5 |
 | `EffectOptions` | 没有版本 | 增加 `version`，进入指纹 | 7.3、5.5 |
 | 漂移策略的粒度 | 按步骤种类与 `name` 可配 | agent 级的策略，`ALLOW` 按 `name` 通配 | 5.5 |
+| PostgreSQL 的 JSON 列 | `JSONB` | `json`：同样校验合法性，但原样保存文本 | 8.1 |
+| PostgreSQL 的标识列 | `uuid` | `TEXT`，与 SQLite 相同 | 第 4 章、8.1 |
+| 跨运行事务的锁序 | 未规定 | 不规定全序；死锁时整个事务重来，`withRun` 的回调因此可能运行不止一次 | 8.4 |
+| 到期定时器的挑选 | 一条 `FOR UPDATE OF r SKIP LOCKED` 语句批量挑出并锁住 | 先不加锁地读一批候选，逐条在锁住运行行的事务里处理 | 9.2 |
+| JSON 的两种转义 | 允许 | `\u0000` 与不成对的代理项转义在边界上拒绝，两种后端一致 | 8.5 |
 
 **尚未实现的部分**
 
 | 部分 | 现状 | 计划 |
 |---|---|---|
-| PostgreSQL 后端、`store.conformance` | 未开始；存储契约的用例目前写在 `SqliteStoreTest` 里 | M4 |
 | 模型提供方适配器、令牌流 | `Provider` 接口已有，由应用实现；`TokenSink` 没有 | M4 |
 | `TxEffect`、`maxTokens` 的强制 | `maxTokens` 已记录，不强制 | M4 |
 | 并发块里的子 Agent 分支 | `Branch` 只能声明 `LLM`、`TOOL`、`EFFECT` | v1.1 |
@@ -2478,7 +2503,7 @@ v1.0 的完成定义，每一项都是二元的：
 
 估算口径：单人全职的人周数，已含每个里程碑自带的测试，不含评审与等待时间。M1 的估算比 Go 版多，原因写在表后。
 
-进度（2026-12-10）：M1 到 M3 的功能范围，以及 M4 中不依赖 PostgreSQL 的部分，已在 SQLite 上实现（14.1 节）。各里程碑的验收还没有按 13.2 节的场景编号逐条对照。
+进度（2026-12-10）：M1 到 M3 的功能范围，以及 M4 中除模型提供方适配器、令牌流、`TxEffect` 与 `maxTokens` 强制之外的部分，已在 SQLite 与 PostgreSQL 上实现（14.1 节）。各里程碑的验收还没有按 13.2 节的场景编号逐条对照。
 
 | 里程碑 | 范围 | 验收 | 估算 |
 |---|---|---|---|
