@@ -23,6 +23,7 @@ import io.github.shangxinxiaolin.spool.store.postgres.PostgresStore;
 import io.github.shangxinxiaolin.spool.store.postgres.PostgresTestDatabase;
 import io.github.shangxinxiaolin.spool.store.sqlite.SqliteStore;
 import io.github.shangxinxiaolin.spool.store.wait.approval.ApprovalOutcome;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -93,6 +94,7 @@ class QuickStartTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void anAgentThatWaitsForAnApproval() throws Exception {
         AtomicInteger modelCalls = new AtomicInteger();
         AtomicInteger tickets = new AtomicInteger();

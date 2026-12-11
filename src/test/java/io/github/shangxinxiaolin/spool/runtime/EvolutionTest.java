@@ -132,6 +132,7 @@ class EvolutionTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aChangedToolContractIsDriftAndTheDefaultPolicyFailsTheRun() throws Exception {
         String id = suspendAfterOneToolCall(RegisterOptions.of("1.0.0"), ToolOptions.of("v1"));
         try (RuntimeFixture next = RuntimeFixture.open(db())) {
@@ -173,6 +174,7 @@ class EvolutionTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aRenamedStepIsNondeterminismNotDrift() throws Exception {
         String id = suspendAfterOneToolCall(RegisterOptions.of("1.0.0"), ToolOptions.of("v1"));
         try (RuntimeFixture next = RuntimeFixture.open(db())) {
@@ -215,6 +217,7 @@ class EvolutionTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void fewerStepCallsThanRecordedIsNondeterminism() throws Exception {
         String id = suspendAfterOneToolCall(RegisterOptions.of("1.0.0"), ToolOptions.of("v1"));
         try (RuntimeFixture next = RuntimeFixture.open(db())) {

@@ -13,6 +13,7 @@ import io.github.shangxinxiaolin.spool.llm.Provider;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
 import io.github.shangxinxiaolin.spool.store.wait.approval.Approval;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -55,6 +56,7 @@ class EffectStepsTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void replaysRecordedStepsWithoutRunningTheirHandlersAgain() throws Exception {
         AtomicInteger first = new AtomicInteger();
         AtomicInteger second = new AtomicInteger();

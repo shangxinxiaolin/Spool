@@ -85,8 +85,9 @@
                     <forkCount>0</forkCount>
                 </configuration>
                 <executions>
-                    <!-- The runtime scenarios again, over PostgreSQL: the same tests, the other
-                         backend. Without a PostgreSQL they are skipped locally and fail under CI. -->
+                    <!-- The runtime scenarios and the gauntlet again, over PostgreSQL: the same
+                         tests, the other backend. Without a PostgreSQL they are skipped locally
+                         and fail under CI. -->
                     <execution>
                         <id>runtime-on-postgres</id>
                         <phase>test</phase>
@@ -96,6 +97,7 @@
                         <configuration>
                             <includes>
                                 <include>**/spool/runtime/*.java</include>
+                                <include>**/spool/gauntlet/*.java</include>
                             </includes>
                             <excludes>
                                 <exclude>**/spool/runtime/PostgresRuntimeTest.java</exclude>

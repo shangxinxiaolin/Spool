@@ -14,6 +14,7 @@ import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
 import io.github.shangxinxiaolin.spool.store.wait.signal.Signal;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -52,6 +53,7 @@ class PostgresStoreConcurrencyTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void claimersWorkingAtOnceNeverShareARun() throws Exception {
         int runs = 240;
         Set<String> claimed = ConcurrentHashMap.newKeySet();
@@ -84,6 +86,7 @@ class PostgresStoreConcurrencyTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aSignalNeverLeavesAWaitingRunStranded() throws Exception {
         try (PostgresStore store = PostgresTestDatabase.require().open(2);
              ExecutorService threads = Executors.newFixedThreadPool(2)) {

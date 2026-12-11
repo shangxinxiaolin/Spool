@@ -22,6 +22,7 @@ import io.github.shangxinxiaolin.spool.store.model.RunStatus;
 import io.github.shangxinxiaolin.spool.store.wait.timer.Timer;
 import io.github.shangxinxiaolin.spool.store.wait.timer.TimerKind;
 import io.github.shangxinxiaolin.spool.store.wait.timer.TimerState;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -83,6 +84,7 @@ public abstract class StoreConformance {
     }
 
     @Test
+    @Tag("gauntlet")
     void jsonTextIsGivenBackAsItWasWritten() {
         // key order, spacing, number spelling and escapes all survive: the agent code gets the
         // same text on replay as it produced the first time, on every backend

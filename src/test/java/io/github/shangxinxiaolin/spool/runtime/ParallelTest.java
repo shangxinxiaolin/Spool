@@ -12,6 +12,7 @@ import io.github.shangxinxiaolin.spool.journal.projection.StepState;
 import io.github.shangxinxiaolin.spool.probe.BehaviorProbe;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -35,6 +36,7 @@ class ParallelTest {
     Path dir;
 
     @Test
+    @Tag("gauntlet")
     void branchesRunAtTheSameTimeAndAnswerInDeclarationOrder() throws Exception {
         // each tool waits for the other: run one after the other, neither could get past the barrier
         CyclicBarrier together = new CyclicBarrier(2);
@@ -226,6 +228,7 @@ class ParallelTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void theFailureOfTheLowestStepIsTheOneRaised() throws Exception {
         try (RuntimeFixture fx = RuntimeFixture.open(db())) {
             fx.runtime.registerTool("first", (ctx, input) -> {

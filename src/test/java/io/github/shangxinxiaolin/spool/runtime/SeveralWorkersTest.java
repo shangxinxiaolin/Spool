@@ -5,6 +5,7 @@ import io.github.shangxinxiaolin.spool.journal.event.EventType;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunFilter;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -21,6 +22,7 @@ class SeveralWorkersTest {
     Path dir;
 
     @Test
+    @Tag("gauntlet")
     void twoWorkersShareTheQueueWithoutRunningAnythingTwice() throws Exception {
         String path = dir.resolve("shared.db").toString();
         AtomicInteger calls = new AtomicInteger();

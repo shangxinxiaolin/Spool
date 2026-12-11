@@ -105,6 +105,19 @@ public final class PostgresTestDatabase {
         return store;
     }
 
+    /** Where the database is, for a worker process that has to reach it on its own. */
+    public String jdbcUrl() {
+        return url;
+    }
+
+    public String user() {
+        return user;
+    }
+
+    public String password() {
+        return password;
+    }
+
     /** A store over a new, empty schema, with a pool of {@code connections} connections. */
     public PostgresStore open(int connections) {
         return open(connections, null);

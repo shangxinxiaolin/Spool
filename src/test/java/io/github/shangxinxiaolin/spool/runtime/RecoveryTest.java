@@ -17,6 +17,7 @@ import io.github.shangxinxiaolin.spool.journal.projection.StepKind;
 import io.github.shangxinxiaolin.spool.store.model.ClaimQuery;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,6 +37,7 @@ class RecoveryTest {
     Path dir;
 
     @Test
+    @Tag("gauntlet")
     void aStepSafeToRetryThatLostItsReceiptIsRunAgain() throws Exception {
         AtomicInteger ran = new AtomicInteger();
         try (RuntimeFixture fx = RuntimeFixture.open(db())) {
@@ -61,6 +63,7 @@ class RecoveryTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aStepNotSafeToRetryThatLostItsReceiptReportsAnUnknownOutcome() throws Exception {
         AtomicInteger ran = new AtomicInteger();
         try (RuntimeFixture fx = RuntimeFixture.open(db())) {
@@ -85,6 +88,7 @@ class RecoveryTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aTransientFailureIsRetriedAfterItsBackoffUnderTheSameKey() throws Exception {
         AtomicInteger attempts = new AtomicInteger();
         List<String> keys = new CopyOnWriteArrayList<>();
@@ -121,6 +125,7 @@ class RecoveryTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void retriesStopWhenThePolicyRunsOut() throws Exception {
         AtomicInteger attempts = new AtomicInteger();
         try (RuntimeFixture fx = RuntimeFixture.open(db())) {
@@ -183,6 +188,7 @@ class RecoveryTest {
     }
 
     @Test
+    @Tag("gauntlet")
     void aRunWhoseWorkerDiedIsTakenOverWhenItsLeaseExpires() throws Exception {
         AtomicInteger ran = new AtomicInteger();
         try (RuntimeFixture fx = RuntimeFixture.open(db())) {
