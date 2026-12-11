@@ -248,7 +248,7 @@ final class JsonValue {
                         case 'n' -> out.append('\n');
                         case 'r' -> out.append('\r');
                         case 't' -> out.append('\t');
-                        case 'u' -> out.append(parseHex4());
+                        case 'u' -> unicode(out);
                         default -> throw error("invalid escape \\" + esc);
                     }
                 } else if (c < 0x20) {
@@ -258,6 +258,35 @@ final class JsonValue {
                 }
             }
             throw error("unterminated string");
+        }
+
+        /**
+         * A backslash-u escape, on its own or as half of a surrogate pair. Two escapes are
+         * refused although JSON allows them: the NUL escape (backslash-u-0000) and an unpaired
+         * surrogate. PostgreSQL rejects both, so a step output carrying either would have its
+         * receipt refused on that backend over and over; refusing it here fails the step cleanly,
+         * on every backend alike.
+         */
+        private void unicode(StringBuilder out) {
+            char code = parseHex4();
+            if (code == 0) {
+                throw error("\\u0000 cannot be stored");
+            }
+            if (Character.isHighSurrogate(code)) {
+                if (!json.startsWith("\\u", pos)) {
+                    throw error("unpaired high surrogate");
+                }
+                pos += 2;
+                char low = parseHex4();
+                if (!Character.isLowSurrogate(low)) {
+                    throw error("unpaired high surrogate");
+                }
+                out.append(code).append(low);
+            } else if (Character.isLowSurrogate(code)) {
+                throw error("unpaired low surrogate");
+            } else {
+                out.append(code);
+            }
         }
 
         private char parseHex4() {

@@ -10,6 +10,7 @@ import io.github.shangxinxiaolin.spool.journal.projection.Journal;
 import io.github.shangxinxiaolin.spool.store.Store;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
+import io.github.shangxinxiaolin.spool.store.postgres.PostgresTestDatabase;
 import io.github.shangxinxiaolin.spool.store.sqlite.SqliteStore;
 
 import java.time.Duration;
@@ -18,12 +19,17 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * A runtime over one SQLite database with polling fast enough for a test. The worker runs on a
+ * A runtime over one database with polling fast enough for a test. The worker runs on a
  * platform thread, as an embedding application would run it, and is drained when the fixture closes.
+ *
+ * <p>The database is SQLite, at the given path. With {@code -Dspool.test.store=postgres} it is
+ * PostgreSQL instead, one schema standing for each path, so that the same scenarios run against
+ * the other backend and have to hold there as well.
  */
 public final class RuntimeFixture implements AutoCloseable {
 
     private static final Duration AWAIT = Duration.ofSeconds(20);
+    private static final boolean POSTGRES = "postgres".equals(System.getProperty("spool.test.store"));
 
     public final Store store;
     public final Runtime runtime;
@@ -37,13 +43,17 @@ public final class RuntimeFixture implements AutoCloseable {
 
     /** A runtime over a migrated database at {@code path}; {@code ":memory:"} for a private one. */
     public static RuntimeFixture open(String path) {
-        SqliteStore store = migrated(path);
-        return new RuntimeFixture(store, Runtime.create(fastOptions(store).build()));
+        return open(migrated(path));
     }
 
-    /** A runtime over a migrated database at {@code path}, with the options of the caller's choosing. */
+    /** A runtime over an already migrated database, with the options of the caller's choosing. */
     public static RuntimeFixture open(String path, Options options) {
         return new RuntimeFixture(options.store(), Runtime.create(options));
+    }
+
+    /** A runtime over an already migrated database, with polling fast enough for a test. */
+    public static RuntimeFixture open(Store store) {
+        return new RuntimeFixture(store, Runtime.create(fastOptions(store).build()));
     }
 
     /** Options over an already migrated store, with polling fast enough for a test. */
@@ -54,8 +64,14 @@ public final class RuntimeFixture implements AutoCloseable {
                 .interruptGrace(Duration.ofMillis(500));
     }
 
-    /** A migrated database at {@code path}; {@code ":memory:"} for a private one. */
-    public static SqliteStore migrated(String path) {
+    /**
+     * A migrated database at {@code path}; {@code ":memory:"} for a private one. Two calls with
+     * the same path give the same database. Which backend it is follows the class comment.
+     */
+    public static Store migrated(String path) {
+        if (POSTGRES) {
+            return PostgresTestDatabase.postgres(path);
+        }
         SqliteStore store = SqliteStore.open(path);
         store.migrate();
         return store;

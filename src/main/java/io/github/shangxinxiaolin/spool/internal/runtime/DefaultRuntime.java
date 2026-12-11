@@ -59,7 +59,7 @@ public final class DefaultRuntime implements Runtime {
     private DefaultRuntime(Options options) {
         this.options = options;
         this.store = options.store();
-        this.db = StoreExecutor.single("ar-db");
+        this.db = StoreExecutor.forStore(store, "ar-db");
         this.client = new DefaultClient(store, db, options, workers);
     }
 

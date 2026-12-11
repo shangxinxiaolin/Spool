@@ -1,5 +1,6 @@
 package io.github.shangxinxiaolin.spool.internal.db;
 
+import io.github.shangxinxiaolin.spool.store.Store;
 import io.github.shangxinxiaolin.spool.store.error.StoreException;
 
 import java.time.Duration;
@@ -54,6 +55,12 @@ public final class StoreExecutor implements AutoCloseable {
     /** A fixed pool, one thread per pooled connection. */
     public static StoreExecutor pooled(int threads, String name) {
         return new StoreExecutor(threads(threads), name);
+    }
+
+    /** One platform thread per thread the store admits at once: {@link Store#ioParallelism()}. */
+    public static StoreExecutor forStore(Store store, String name) {
+        int threads = store.ioParallelism();
+        return threads == 1 ? single(name) : pooled(threads, name);
     }
 
     private static int threads(int threads) {

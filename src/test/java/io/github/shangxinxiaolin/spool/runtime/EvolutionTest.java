@@ -14,10 +14,12 @@ import io.github.shangxinxiaolin.spool.journal.event.EventType;
 import io.github.shangxinxiaolin.spool.journal.projection.Descriptor;
 import io.github.shangxinxiaolin.spool.journal.projection.StepResult;
 import io.github.shangxinxiaolin.spool.probe.BehaviorProbe;
+import io.github.shangxinxiaolin.spool.store.Store;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunFilter;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
 import io.github.shangxinxiaolin.spool.store.sqlite.SqliteStore;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -361,6 +363,7 @@ class EvolutionTest {
     }
 
     @Test
+    @Tag("sqlite")
     void aRuntimeRefusesADatabaseThatWasNotMigratedToThisBuild() {
         SqliteStore store = SqliteStore.open(":memory:");
         IllegalStateException refused = assertThrows(IllegalStateException.class,
@@ -375,6 +378,8 @@ class EvolutionTest {
             fx.runtime.register("agent", (ctx, input) -> "null", RegisterOptions.of("1.0.0"));
 
             assertThrows(ValidationException.class, () -> fx.start("agent", "not json"));
+            // JSON by the letter, but no backend stores a NUL escape: refused the same way, before any write
+            assertThrows(ValidationException.class, () -> fx.start("agent", "{\"s\":\"a\\u0000b\"}"));
             assertTrue(fx.runtime.client().listRuns(new RunFilter(null, null, null, null, null, 0, 0)).isEmpty());
         }
     }
@@ -411,7 +416,7 @@ class EvolutionTest {
 
     @Test
     void recordingTheStepInputKeepsItNextToItsDigest() throws Exception {
-        SqliteStore store = RuntimeFixture.migrated(dir.resolve("recorded.db").toString());
+        Store store = RuntimeFixture.migrated(dir.resolve("recorded.db").toString());
         try (RuntimeFixture fx = RuntimeFixture.open("unused",
                 RuntimeFixture.fastOptions(store).recordStepInput(true).build())) {
             fx.runtime.register("agent", (ctx, input) -> ctx.effect("echo", input, (c, in) -> in),

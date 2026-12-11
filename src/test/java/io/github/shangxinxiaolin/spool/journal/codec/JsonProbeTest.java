@@ -66,4 +66,20 @@ class JsonProbeTest {
         assertEquals(business, Json.decode(Json.encode(new Payloads.Completed(raw)), Payloads.Completed.class)
                 .output().text());
     }
+
+    @Test
+    void aNulEscapeIsRefusedBecauseNoBackendKeepsIt() {
+        // PostgreSQL rejects the NUL escape inside JSON, so a step output carrying it would never
+        // get its receipt there: the text is refused here, before anything is written, everywhere
+        assertThrows(IllegalArgumentException.class, () -> RawJson.of("{\"s\":\"a\\u0000b\"}"));
+    }
+
+    @Test
+    void anUnpairedSurrogateEscapeIsRefusedButAPairIsText() {
+        assertThrows(IllegalArgumentException.class, () -> RawJson.of("{\"s\":\"\\ud83d\"}"));
+        assertThrows(IllegalArgumentException.class, () -> RawJson.of("{\"s\":\"x\\ude00\"}"));
+
+        assertEquals("\"" + new String(Character.toChars(0x1F600)) + "\"",
+                RawJson.of("\"\\ud83d\\ude00\"").canonical());
+    }
 }

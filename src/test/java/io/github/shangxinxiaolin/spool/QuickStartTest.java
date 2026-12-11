@@ -19,6 +19,8 @@ import io.github.shangxinxiaolin.spool.llm.LlmRequest;
 import io.github.shangxinxiaolin.spool.llm.Provider;
 import io.github.shangxinxiaolin.spool.store.model.Run;
 import io.github.shangxinxiaolin.spool.store.model.RunStatus;
+import io.github.shangxinxiaolin.spool.store.postgres.PostgresStore;
+import io.github.shangxinxiaolin.spool.store.postgres.PostgresTestDatabase;
 import io.github.shangxinxiaolin.spool.store.sqlite.SqliteStore;
 import io.github.shangxinxiaolin.spool.store.wait.approval.ApprovalOutcome;
 import org.junit.jupiter.api.Test;
@@ -62,6 +64,31 @@ class QuickStartTest {
             assertEquals("{\"ticket_id\":\"T-1\"}", run.output());
         } finally {
             runtime.close(); // the second close of a runtime does nothing
+        }
+    }
+
+    @Test
+    void theQuickStartOnPostgres() throws Exception {
+        // the README's PostgreSQL example, run as written; skipped when there is no PostgreSQL
+        PostgresStore store = PostgresTestDatabase.require().named("quick-start", 16);
+        store.migrate();
+        Runtime runtime = Runtime.create(Options.of(store));
+        try {
+            runtime.register("triage", Triage::run, RegisterOptions.of("1.0.0"));
+            runtime.registerTool("ticket.create", new TicketTool(),
+                    ToolOptions.builder("1.0.0").timeout(Duration.ofSeconds(10)).build());
+            Worker worker = runtime.newWorker(WorkerOptions.builder().id("worker-1").build());
+            Thread workerThread = Thread.ofPlatform().name("ar-worker").start(worker::run);
+            RunHandle handle = runtime.start(RunOptions.builder("triage", "{\"report_id\":\"r-43\"}")
+                    .idempotencyKey("r-43").build());
+            Run run = runtime.client().await(handle.id(), Duration.ofMinutes(5));
+            runtime.close();
+            workerThread.join();
+
+            assertEquals(RunStatus.COMPLETED, run.status(), () -> "run ended as " + run.status() + " " + run.error());
+            assertEquals("{\"ticket_id\":\"T-1\"}", run.output());
+        } finally {
+            runtime.close();
         }
     }
 

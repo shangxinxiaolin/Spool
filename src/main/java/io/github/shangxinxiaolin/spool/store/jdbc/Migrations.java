@@ -59,6 +59,11 @@ public final class Migrations {
         return latest;
     }
 
+    /** The scripts the backend carries, in version order. */
+    public List<Script> scripts() {
+        return scripts;
+    }
+
     /** Applies every script that is not applied yet. A no-op on an up-to-date database. */
     void apply(Session session) {
         session.inWrite(tx -> {

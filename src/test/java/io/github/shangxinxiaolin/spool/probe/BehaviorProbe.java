@@ -10,10 +10,15 @@ public final class BehaviorProbe {
     private BehaviorProbe() {
     }
 
+    /**
+     * Writes the section {@code id} of the observed-behaviour page. It is written once per build:
+     * a second pass of the same scenarios over another backend ({@code -Dspool.test.store})
+     * verifies what the page says and records nothing.
+     */
     public static void record(String id, String title, Class<?> source, String method, String observations)
             throws IOException {
         String directory = System.getenv("AGENT_RUNTIME_PROBE_DIR");
-        if (directory == null) {
+        if (directory == null || System.getProperty("spool.test.store") != null) {
             return;
         }
         String link = "../src/test/java/" + source.getName().replace('.', '/') + ".java";

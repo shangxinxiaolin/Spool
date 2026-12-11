@@ -7,6 +7,10 @@ import java.util.Objects;
  * Encoding writes {@code text} as it is instead of wrapping it in a JSON string, which is what the
  * Go prototype's {@code json.RawMessage} does; decoding gives back the original text. A field that is
  * absent stays {@code null} in Java, so "missing" and "explicit JSON null" stay distinguishable.
+ *
+ * <p>The text has to be one JSON value that every backend can store as written. Two escapes that
+ * JSON allows are therefore refused: the NUL escape (backslash-u-0000) and an unpaired surrogate,
+ * neither of which PostgreSQL keeps.
  */
 public record RawJson(String text) {
 
